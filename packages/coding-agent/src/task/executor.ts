@@ -3778,6 +3778,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 			parentToolCallId: args.parentToolCallId,
 			detached: args.detached,
 			agentSource: agent.source,
+			assignment,
 			description: progress.description,
 			status: progress.status as SubagentRunEnd,
 			sessionFile: args.sessionFile,
@@ -4077,7 +4078,7 @@ function emitSubagentStarted(
 		description?: string;
 	},
 	agent: Pick<AgentDefinition, "name" | "source">,
-	start: { id: string; detached?: boolean; sessionFile?: string; index: number },
+	start: { id: string; detached?: boolean; sessionFile?: string; index: number; assignment?: string },
 ): StartedSubagentLifecycle {
 	const payload: SubagentLifecyclePayload = {
 		id: start.id,
@@ -4085,6 +4086,7 @@ function emitSubagentStarted(
 		parentToolCallId: options.parentToolCallId,
 		detached: start.detached,
 		agentSource: agent.source,
+		assignment: start.assignment,
 		description: options.description,
 		status: "started",
 		sessionFile: start.sessionFile,
@@ -4299,6 +4301,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			id,
 			agent,
 			task: ircTask,
+			assignment: ircTask,
 			description: options.description,
 			modelOverride: options.modelOverride,
 			modelRole: options.modelRole,
@@ -4319,7 +4322,13 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			onYieldAccepted: registerWakeJob,
 		});
 
-		const lifecycle = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
+		const lifecycle = emitSubagentStarted(options, agent, {
+			id,
+			detached: true,
+			sessionFile,
+			index,
+			assignment: ircTask,
+		});
 
 		turnMonitor.setActiveSession(session);
 		const unsubscribeTurn = turnMonitor.attach(session);
@@ -4841,6 +4850,7 @@ async function driveFollowUpTurn(
 		id,
 		agent,
 		task: message,
+		assignment: message,
 		description: options.description,
 		modelRole: options.modelRole,
 		signal,
@@ -4856,7 +4866,13 @@ async function driveFollowUpTurn(
 		completionProbe: options.completionProbe ?? false,
 	});
 
-	const lifecycle = emitSubagentStarted(options, agent, { id, detached: true, sessionFile, index });
+	const lifecycle = emitSubagentStarted(options, agent, {
+		id,
+		detached: true,
+		sessionFile,
+		index,
+		assignment: message,
+	});
 	let outcome: DriveOutcome | undefined;
 	let releaseIrcWakes: (() => void) | undefined;
 	try {
@@ -6341,6 +6357,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			lifecycle = emitSubagentStarted(options, agent, {
 				id,
 				detached: options.detached,
+				assignment,
 				sessionFile: subtaskSessionFile,
 				index,
 			});
