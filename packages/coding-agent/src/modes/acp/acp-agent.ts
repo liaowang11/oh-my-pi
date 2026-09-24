@@ -2171,6 +2171,9 @@ export class AcpAgent implements Agent {
 	}
 
 	#handleLifetimeEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
+		if (event.type !== "thinking_level_changed" && event.type !== "model_changed" && !isPromptTurnInFlight(record.promptTurn)) {
+			this.#trackLifetimeDelivery(record, event.type, this.#handleAutonomousEvent(record, event));
+		}
 		const sessionId = record.protocolSessionId;
 		let notification: AcpLifetimeNotification;
 		if (event.type === "auto_compaction_start") {
@@ -2309,74 +2312,20 @@ export class AcpAgent implements Agent {
 			return;
 		}
 
-		// Starts can be suppressed by the mapper, and providers can reuse IDs in later steps.
-		// Invalidate synchronously, before any delivery awaits, so an older end cannot erase a newer start.
-		if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
-			promptTurn.publishedToolCalls.delete(event.toolCallId);
-		}
-		if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
-			record.toolArgsById.set(event.toolCallId, event.args);
-		}
-
-		this.#prepareLiveAssistantMessage(record, event);
-		const imageDataCache = new Map<string, string>();
-		const resolveImageDataForAcp = (data: string, mimeType: string | undefined): string => {
-			const key = `${mimeType ?? ""}\u0000${data}`;
-			const cached = imageDataCache.get(key);
-			if (cached !== undefined) return cached;
-			const resolved = resolveImageDataSync(this.#blobs, data);
-			imageDataCache.set(key, resolved);
-			return resolved;
-		};
-		const streamedAssistantError =
-			event.type === "message_update" &&
-			event.message.role === "assistant" &&
-			event.assistantMessageEvent.type === "error";
-		for (const notification of mapAgentSessionEventToAcpSessionUpdates(event, record.protocolSessionId, {
-			getMessageId: message => this.#getLiveMessageId(record, message),
-			getMessageProgress: message => this.#getLiveMessageProgress(record, message),
-			getToolArgs: toolCallId => record.toolArgsById.get(toolCallId),
-			cwd: record.session.sessionManager.getCwd(),
-			resolveImageData: resolveImageDataForAcp,
-		})) {
-			if (!this.#canDeliver(record, promptTurn)) return;
-			if (notification.update.sessionUpdate === "tool_call") {
-				record.openToolCallIds.add(notification.update.toolCallId);
-			} else if (
-				notification.update.sessionUpdate === "tool_call_update" &&
-				(notification.update.status === "completed" || notification.update.status === "failed")
-			) {
-				record.openToolCallIds.delete(notification.update.toolCallId);
-			}
-			record.displayTerminals?.apply(event, notification.update, record.session.sessionManager.getCwd());
-			const delivery = this.#connection.sessionUpdate(notification);
-			if (notification.update.sessionUpdate === "tool_call" && event.type === "tool_execution_start") {
-				record.displayTerminals?.announced(event.toolCallId);
-				// Bounded by in-flight calls: every start/end above removes its entry.
-				promptTurn.publishedToolCalls.set(event.toolCallId, {
-					name: event.toolName,
-					delivered: delivery,
-				});
-			}
-			if (streamedAssistantError) {
-				// Resolves true only once the error chunk actually reached the
-				// client — a failed delivery keeps the agent_end fallback armed.
-				const outcome = delivery.then(
-					() => true,
-					() => false,
-				);
-				const prior = promptTurn.errorTextDelivery;
-				promptTurn.errorTextDelivery = prior ? Promise.all([prior, outcome]).then(([a, b]) => a || b) : outcome;
-			}
-			await delivery;
-		}
-		if (!this.#canDeliver(record, promptTurn)) return;
-		if (event.type === "tool_execution_end") {
-			record.toolArgsById.delete(event.toolCallId);
-		}
-		this.#clearLiveAssistantMessageAfterEvent(record, event);
+		await this.#forwardSessionEvent(record, event, promptTurn, delivery => {
+			if (!streamedAssistantError) return;
+			// Resolves true only once the error chunk actually reached the
+			// client — a failed delivery keeps the agent_end fallback armed.
+			const outcome = delivery.then(
+				() => true,
+				() => false,
+			);
+			const prior = promptTurn.errorTextDelivery;
+			promptTurn.errorTextDelivery = prior ? Promise.all([prior, outcome]).then(([a, b]) => a || b) : outcome;
+		});
 
 		if (event.type === "agent_end") {
+			if (!this.#canDeliver(record, promptTurn)) return;
 			await this.#flushMissedFinalAssistantText(record, event);
 			await this.#flushUnreportedTurnError(record, promptTurn, event);
 			await this.#emitEndOfTurnUpdates(record, promptTurn);
@@ -2400,6 +2349,92 @@ export class AcpAgent implements Agent {
 				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
 			});
 		}
+	}
+
+	/**
+	 * Stream a turn the agent started on its own — a finished background job or
+	 * a queued follow-up flushed by the idle yield queue after `end_turn`. No
+	 * `session/prompt` owns it, so nothing here may touch `record.promptTurn`
+	 * or settle a `PromptResponse`; the content simply reaches the client as
+	 * ordinary `session/update`s instead of vanishing into the session file
+	 * (#9157). The `agent_end` fallbacks mirror the owned path so a turn that
+	 * only streamed thinking, or failed before streaming, still surfaces.
+	 */
+	async #handleAutonomousEvent(record: ManagedSessionRecord, event: AgentSessionEvent): Promise<void> {
+		try {
+			await this.#forwardSessionEvent(record, event);
+			if (event.type === "agent_end") {
+				await this.#flushMissedFinalAssistantText(record, event);
+				await this.#flushUnreportedTurnError(record, undefined, event);
+				record.liveMessageId = undefined;
+				record.liveMessageProgress = undefined;
+			}
+		} catch (error) {
+			logger.warn("ACP autonomous event handler failed", { sessionId: record.session.sessionId, error });
+		}
+	}
+
+	async #forwardSessionEvent(
+		record: ManagedSessionRecord,
+		event: AgentSessionEvent,
+		promptTurn?: PromptTurnState,
+		onDelivery?: (delivery: Promise<void>) => void,
+	): Promise<void> {
+		// Starts can be suppressed by the mapper, and providers can reuse IDs in later steps.
+		// Invalidate synchronously, before any delivery awaits, so an older end cannot erase a newer start.
+		if (promptTurn && (event.type === "tool_execution_start" || event.type === "tool_execution_end")) {
+			promptTurn.publishedToolCalls.delete(event.toolCallId);
+		}
+		if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
+			record.toolArgsById.set(event.toolCallId, event.args);
+		}
+
+		this.#prepareLiveAssistantMessage(record, event);
+		const imageDataCache = new Map<string, string>();
+		const resolveImageDataForAcp = (data: string, mimeType: string | undefined): string => {
+			const key = `${mimeType ?? ""}\u0000${data}`;
+			const cached = imageDataCache.get(key);
+			if (cached !== undefined) return cached;
+			const resolved = resolveImageDataSync(this.#blobs, data);
+			imageDataCache.set(key, resolved);
+			return resolved;
+		};
+		for (const notification of mapAgentSessionEventToAcpSessionUpdates(event, record.protocolSessionId, {
+			getMessageId: message => this.#getLiveMessageId(record, message),
+			getMessageProgress: message => this.#getLiveMessageProgress(record, message),
+			getToolArgs: toolCallId => record.toolArgsById.get(toolCallId),
+			cwd: record.session.sessionManager.getCwd(),
+			resolveImageData: resolveImageDataForAcp,
+		})) {
+			if (promptTurn && !this.#canDeliver(record, promptTurn)) return;
+			if (notification.update.sessionUpdate === "tool_call") {
+				record.openToolCallIds.add(notification.update.toolCallId);
+			} else if (
+				notification.update.sessionUpdate === "tool_call_update" &&
+				(notification.update.status === "completed" || notification.update.status === "failed")
+			) {
+				record.openToolCallIds.delete(notification.update.toolCallId);
+			}
+			record.displayTerminals?.apply(event, notification.update, record.session.sessionManager.getCwd());
+			const delivery = this.#connection.sessionUpdate(notification);
+			if (notification.update.sessionUpdate === "tool_call" && event.type === "tool_execution_start") {
+				record.displayTerminals?.announced(event.toolCallId);
+			}
+			if (promptTurn && notification.update.sessionUpdate === "tool_call" && event.type === "tool_execution_start") {
+				// Bounded by in-flight calls: every start/end above removes its entry.
+				promptTurn.publishedToolCalls.set(event.toolCallId, {
+					name: event.toolName,
+					delivered: delivery,
+				});
+			}
+			onDelivery?.(delivery);
+			await delivery;
+		}
+		if (promptTurn && !this.#canDeliver(record, promptTurn)) return;
+		if (event.type === "tool_execution_end") {
+			record.toolArgsById.delete(event.toolCallId);
+		}
+		this.#clearLiveAssistantMessageAfterEvent(record, event);
 	}
 
 	/**
@@ -2459,14 +2494,14 @@ export class AcpAgent implements Agent {
 	 */
 	async #flushUnreportedTurnError(
 		record: ManagedSessionRecord,
-		promptTurn: PromptTurnState,
+		promptTurn: PromptTurnState | undefined,
 		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
 	): Promise<void> {
-		const streamedDelivery = promptTurn.errorTextDelivery;
+		const streamedDelivery = promptTurn?.errorTextDelivery;
 		if (streamedDelivery && (await streamedDelivery)) {
 			return;
 		}
-		if (!this.#canDeliver(record, promptTurn)) return;
+		if (promptTurn && !this.#canDeliver(record, promptTurn)) return;
 		const lastAssistant = [...event.messages]
 			.reverse()
 			.find((message): message is AssistantMessage => message.role === "assistant");
