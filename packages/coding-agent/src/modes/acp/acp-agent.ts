@@ -56,6 +56,7 @@ import {
 	type SetSessionModeResponse,
 	type SetSessionTitleRequest,
 	type SetSessionTitleResponse,
+	type SubagentWorkState,
 	type Usage,
 } from "@oh-my-pi/pi-utils/acp";
 import { disableProvider, enableProvider } from "../../capability";
@@ -103,6 +104,7 @@ import type { UsageStatistics } from "../../session/session-entries";
 import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
 import { titleFitsSessionSlot } from "../../session/session-title-slot";
+import { loadSessionMessagesReadOnly } from "../../session/session-loader";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import type { SlashCommandHostFeature } from "../../slash-commands/types";
@@ -135,6 +137,7 @@ import {
 } from "../../tts/models";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
+import type { EventBus } from "../../utils/event-bus";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import { AcpDisplayTerminals } from "./acp-display-terminals";
 import {
@@ -144,6 +147,7 @@ import {
 	mapAgentSessionEventToAcpSessionUpdates,
 	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
+import { AcpSubagentRelay, clientSupportsSubagents, subagentSessionId } from "./acp-subagents";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
 import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
 import {
@@ -478,6 +482,9 @@ type ManagedSessionRecord = {
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
 	pendingLifetimeNotifications: AcpLifetimeNotification[] | undefined;
+	// Relays task-tool subagents as ACP subagents-RFD child sessions; set only when the
+	// client advertises `subagents`. Released in `#disposeSessionRecord`.
+	subagentRelay: AcpSubagentRelay | undefined;
 	// Goal auto-continuation bookkeeping, same rule as the TUI: a continuation
 	// turn that did no tool work, or repeated the previous one, stops the chain
 	// until the user speaks again.
@@ -495,6 +502,20 @@ type ReplayableMessage = {
 	toolName?: string;
 	details?: unknown;
 	isError?: boolean;
+	stopReason?: string;
+};
+
+/**
+ * State of one pass over a session's subagent children: a `session/load`
+ * replay, or (`send` a no-op) a `session/resume` that registers them unsent.
+ */
+type SubagentReplay = {
+	rootSessionId: string;
+	relay: AcpSubagentRelay;
+	cwd: string;
+	replayed: Set<string>;
+	send: (notification: SessionNotification) => Promise<void>;
+	announce: boolean;
 };
 
 type ReplayableToolItem = {
@@ -524,6 +545,8 @@ type MCPSourceMap = {
 type AcpSessionHandle = {
 	session: AgentSession;
 	setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
+	// The bus the session's task tool publishes subagent frames on.
+	eventBus?: EventBus;
 };
 
 type CreateAcpSession = (
@@ -531,11 +554,49 @@ type CreateAcpSession = (
 	options?: { interactivePrompts?: boolean },
 ) => Promise<AgentSession | AcpSessionHandle>;
 
+/**
+ * The subagents a task tool result spawned: `results` for a run the call
+ * waited on, `progress` for a detached one.
+ */
+function taskResultSubagents(details: unknown): Array<{ id: string; description: string | undefined }> {
+	if (typeof details !== "object" || details === null) return [];
+	const { results, progress } = details as { results?: unknown; progress?: unknown };
+	const children = new Map<string, string | undefined>();
+	for (const list of [results, progress]) {
+		if (!Array.isArray(list)) continue;
+		for (const item of list) {
+			if (typeof item !== "object" || item === null) continue;
+			const { id, description } = item as { id?: unknown; description?: unknown };
+			if (typeof id !== "string" || id.length === 0) continue;
+			const label = typeof description === "string" ? description.trim() || undefined : undefined;
+			children.set(id, children.get(id) ?? label);
+		}
+	}
+	return [...children].map(([id, description]) => ({ id, description }));
+}
+
+/** The idle snapshot that ends a replayed child, from its last assistant message's stop reason. */
+function replayedIdleState(stopReason: string | undefined): SubagentWorkState {
+	switch (stopReason) {
+		case undefined:
+			return { state: "idle" };
+		case "error":
+			return { state: "idle", stopReason: "error" };
+		case "aborted":
+			return { state: "idle", stopReason: "cancelled" };
+		default:
+			return { state: "idle", stopReason: "end_turn" };
+	}
+}
+
 function normalizeCreatedAcpSession(created: AgentSession | AcpSessionHandle): {
 	session: AgentSession;
 	setToolUIContext: AcpSessionHandle["setToolUIContext"] | undefined;
+	eventBus: EventBus | undefined;
 } {
-	return "session" in created ? created : { session: created, setToolUIContext: undefined };
+	return "session" in created
+		? { session: created.session, setToolUIContext: created.setToolUIContext, eventBus: created.eventBus }
+		: { session: created, setToolUIContext: undefined, eventBus: undefined };
 }
 
 type AcpSpeechOption = {
@@ -1239,6 +1300,7 @@ export class AcpAgent implements Agent {
 		this.#assertAbsoluteCwd(params.cwd);
 		const record = await this.#loadManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []);
 		await record.session.modelRegistry.awaitBackgroundRefresh();
+		await this.#replaySessionHistory(record, { send: false });
 		const response: ResumeSessionResponse = {
 			configOptions: this.#buildConfigOptions(record.session),
 			modes: this.#buildModeState(record.session),
@@ -2047,7 +2109,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #createNewSessionRecord(cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
-		const { session, setToolUIContext } = normalizeCreatedAcpSession(
+		const { session, setToolUIContext, eventBus } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
@@ -2058,7 +2120,7 @@ export class AcpAgent implements Agent {
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext);
+		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, undefined, eventBus);
 	}
 
 	async #loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
@@ -2165,7 +2227,7 @@ export class AcpAgent implements Agent {
 
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
 		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId);
-		const { session, setToolUIContext } = normalizeCreatedAcpSession(
+		const { session, setToolUIContext, eventBus } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(params.cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
@@ -2184,7 +2246,7 @@ export class AcpAgent implements Agent {
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, params.mcpServers ?? [], setToolUIContext);
+		return await this.#registerPreparedSession(session, params.mcpServers ?? [], setToolUIContext, eventBus);
 	}
 
 	async #openStoredSession(
@@ -2193,7 +2255,7 @@ export class AcpAgent implements Agent {
 		mcpServers: McpServer[],
 		protocolSessionId: string,
 	): Promise<ManagedSessionRecord> {
-		const { session, setToolUIContext } = normalizeCreatedAcpSession(
+		const { session, setToolUIContext, eventBus } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
@@ -2210,7 +2272,7 @@ export class AcpAgent implements Agent {
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId);
+		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId, eventBus);
 	}
 
 	async #registerPreparedSession(
@@ -2218,6 +2280,7 @@ export class AcpAgent implements Agent {
 		mcpServers: McpServer[],
 		setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined,
 		protocolSessionId = session.sessionId,
+		eventBus: EventBus | undefined,
 	): Promise<ManagedSessionRecord> {
 		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
 		// Registered before extensions start: a `session_start` handler can already replace the durable session.
@@ -2252,6 +2315,15 @@ export class AcpAgent implements Agent {
 		// own (ACP sessions run with `enableMCP: false`); read it live so every
 		// reconfiguration's `refreshMCPTools` rebuild renders its instructions.
 		session.setMcpServerInstructionsSource(() => record.mcpManager?.getServerInstructions());
+		if (eventBus && clientSupportsSubagents(this.#clientCapabilities)) {
+			record.subagentRelay = new AcpSubagentRelay({
+				sessionId: session.sessionId,
+				eventBus,
+				send: notification => this.#connection.sessionUpdate(notification),
+				getCwd: () => session.sessionManager.getCwd(),
+				resolveImageData: data => resolveImageDataSync(this.#blobs, data),
+			});
+		}
 		try {
 			const unsubscribeEvents = session.subscribe(event => {
 				this.#handleLifetimeEvent(record, event);
@@ -2310,6 +2382,7 @@ export class AcpAgent implements Agent {
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
 			pendingLifetimeNotifications: undefined,
+			subagentRelay: undefined,
 			goalContinuation: { pendingTurns: 0, previousActivity: undefined, stalled: false },
 		};
 	}
@@ -3613,21 +3686,148 @@ export class AcpAgent implements Agent {
 		return parsed;
 	}
 
-	async #replaySessionHistory(record: ManagedSessionRecord): Promise<void> {
-		const cwd = record.session.sessionManager.getCwd();
+	/**
+	 * Replays the session's history, or with `send: false` (`session/resume`)
+	 * only registers its subagent children, so one that runs again is
+	 * announced, ancestors first, before its traffic.
+	 */
+	async #replaySessionHistory(record: ManagedSessionRecord, options: { send?: boolean } = {}): Promise<void> {
+		const { sessionManager } = record.session;
+		const sessionId = record.protocolSessionId;
+		const cwd = sessionManager.getCwd();
+		const send =
+			options.send === false
+				? async () => {}
+				: (notification: SessionNotification) => this.#connection.sessionUpdate(notification);
+		if (options.send === false && !record.subagentRelay) return;
+		const subagents: SubagentReplay | undefined = record.subagentRelay && {
+			rootSessionId: sessionId,
+			relay: record.subagentRelay,
+			cwd,
+			replayed: new Set(),
+			send,
+			announce: options.send !== false,
+		};
+		await this.#replayMessages(
+			send,
+			sessionId,
+			sessionManager.buildSessionContext().messages as ReplayableMessage[],
+			cwd,
+			sessionManager.getSessionFile(),
+			subagents,
+		);
+	}
+
+	/**
+	 * Replays `messages` into `sessionId`. With `subagents`, each task tool
+	 * result is followed by the replay of the children it spawned; with
+	 * `prompts`, the session is such a child and its user messages are the
+	 * prompts its parent sent. Returns the number of prompts replayed.
+	 */
+	async #replayMessages(
+		send: (notification: SessionNotification) => Promise<void>,
+		sessionId: string,
+		messages: ReplayableMessage[],
+		cwd: string,
+		sessionFile: string | undefined,
+		subagents: SubagentReplay | undefined,
+		prompts?: { parentSessionId: string },
+	): Promise<number> {
 		const replayedToolCallIds = new Set<string>();
 		const replayedToolCallArgs = new Map<string, unknown>();
-		for (const message of record.session.sessionManager.buildSessionContext().messages as ReplayableMessage[]) {
+		let promptCount = 0;
+		for (const message of messages) {
+			if (prompts && message.role === "user") {
+				promptCount += 1;
+				await send({
+					sessionId,
+					update: {
+						sessionUpdate: "session_message",
+						messageId: `${sessionId}:prompt:${promptCount}`,
+						senderSessionId: prompts.parentSessionId,
+						recipientSessionId: sessionId,
+						content: buildUserMessageChunks(sessionId, message.content).flatMap(({ update }) =>
+							update.sessionUpdate === "user_message_chunk" ? [update.content] : [],
+						),
+					},
+				});
+				continue;
+			}
 			for (const notification of this.#messageToReplayNotifications(
-				record.protocolSessionId,
+				sessionId,
 				message,
 				cwd,
 				replayedToolCallIds,
 				replayedToolCallArgs,
 			)) {
-				await this.#connection.sessionUpdate(notification);
+				await send(notification);
+			}
+			if (subagents && sessionFile && message.role === "toolResult" && message.toolName === "task") {
+				for (const child of taskResultSubagents(message.details)) {
+					await this.#replaySubagent(child, sessionId, sessionFile, subagents);
+				}
 			}
 		}
+		return promptCount;
+	}
+
+	/**
+	 * Replays one subagent from its own transcript, which the task tool keeps
+	 * at `<caller session file minus .jsonl>/<id>.jsonl`: an announcement on
+	 * its parent without a work state, its history under its live session id,
+	 * then an idle snapshot. A child without a transcript stays unexposed.
+	 */
+	async #replaySubagent(
+		child: { id: string; description: string | undefined },
+		parentSessionId: string,
+		parentSessionFile: string,
+		subagents: SubagentReplay,
+	): Promise<void> {
+		if (subagents.replayed.has(child.id) || !parentSessionFile.endsWith(".jsonl")) return;
+		subagents.replayed.add(child.id);
+		const sessionFile = path.join(parentSessionFile.slice(0, -".jsonl".length), `${child.id}.jsonl`);
+		let messages: ReplayableMessage[];
+		try {
+			messages = (await loadSessionMessagesReadOnly(sessionFile)) as ReplayableMessage[];
+		} catch (error) {
+			logger.debug("ACP subagent transcript unavailable for replay", { sessionFile, error: String(error) });
+			return;
+		}
+		if (messages.length === 0) return;
+		const sessionId = subagentSessionId(subagents.rootSessionId, child.id);
+		await subagents.send({
+			sessionId: parentSessionId,
+			update: {
+				sessionUpdate: "subagent_update",
+				sessionId,
+				title: child.id,
+				...(child.description ? { description: child.description } : {}),
+			},
+		});
+		const prompts = await this.#replayMessages(
+			subagents.send,
+			sessionId,
+			messages,
+			subagents.cwd,
+			sessionFile,
+			subagents,
+			{
+				parentSessionId,
+			},
+		);
+		const last = messages.findLast(message => message.role === "assistant");
+		await subagents.send({
+			sessionId: parentSessionId,
+			update: { sessionUpdate: "subagent_update", sessionId, state: replayedIdleState(last?.stopReason) },
+		});
+		subagents.relay.restore(child.id, {
+			sessionId,
+			parentSessionId,
+			title: child.id,
+			description: child.description,
+			prompts,
+			announced: subagents.announce,
+		});
 	}
 
 	#messageToReplayNotifications(
@@ -4113,6 +4313,7 @@ export class AcpAgent implements Agent {
 		record.lifetimeUnsubscribe?.();
 		record.commandMetadataUnsubscribe?.();
 		record.pendingLifetimeNotifications = undefined;
+		record.subagentRelay?.dispose();
 		if (record.mcpManager) {
 			const previous = record.mcpManager;
 			record.mcpManager = undefined;
