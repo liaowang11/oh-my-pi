@@ -13,7 +13,13 @@ import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-se
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand as run } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import * as sshConfigWriter from "@oh-my-pi/pi-coding-agent/ssh/config-writer";
-import { cfgOvnfsPath, cfgWorktreeCleanSource } from "@oh-my-pi/pi-coding-agent/task/settings";
+import {
+	cfgOvnfsPath,
+	cfgTaskAgentModelOverrides,
+	cfgTaskAgentPrewalk,
+	cfgTaskDisabledAgents,
+	cfgWorktreeCleanSource,
+} from "@oh-my-pi/pi-coding-agent/task/settings";
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
 import { getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../src/ui/theme/service";
@@ -291,7 +297,6 @@ describe("ACP builtin slash commands", () => {
 		"/loop",
 		"/hotkeys",
 		"/extensions",
-		"/agents",
 		"/copy",
 		"/btw hi",
 		"/new",
@@ -1157,5 +1162,52 @@ describe("settings, MCP, SSH, plugins, and context commands", () => {
 		expect(await run("/context", runtime)).toEqual(CONSUMED);
 		expect(output[0]).toContain("tokens");
 		expect(output[0].split("\n").length).toBeGreaterThan(1);
+	});
+});
+
+describe("/agents", () => {
+	it("disables an agent in the live session even when the host pinned the default", async () => {
+		const { output, runtime } = createRuntime();
+		// ACP/RPC soft-pin unconfigured task.* keys to their defaults (`applyProtocolDefaults`).
+		cfgTaskDisabledAgents.pinDefault(runtime.settings);
+
+		expect(await run("/agents disable scout", runtime)).toEqual({ consumed: true });
+
+		expect(cfgTaskDisabledAgents.get(runtime.settings)).toEqual(["scout"]);
+		expect(output).toEqual(["scout disabled"]);
+	});
+
+	it("sets and clears a per-agent model override", async () => {
+		const { output, runtime } = createRuntime();
+		cfgTaskAgentModelOverrides.pinDefault(runtime.settings);
+
+		await run("/agents model scout anthropic/claude-haiku", runtime);
+		expect(cfgTaskAgentModelOverrides.get(runtime.settings)).toEqual({ scout: "anthropic/claude-haiku" });
+		expect(output.at(-1)).toBe("scout model: anthropic/claude-haiku");
+
+		await run("/agents model scout default", runtime);
+		expect(cfgTaskAgentModelOverrides.get(runtime.settings)).toEqual({});
+		expect(output.at(-1)).toBe("scout model: @smol");
+	});
+
+	it("lists agents with their overrides applied", async () => {
+		const { output, runtime } = createRuntime();
+		cfgTaskAgentPrewalk.set(runtime.settings, { scout: "on" });
+		cfgTaskDisabledAgents.set(runtime.settings, ["reviewer"]);
+
+		await run("/agents", runtime);
+
+		const lines = output[0]?.split("\n") ?? [];
+		expect(lines).toContain("scout [bundled] enabled · model: @smol · prewalk: on (@smol) · advisor: off");
+		expect(lines.find(line => line.startsWith("reviewer "))).toStartWith("reviewer [bundled] disabled");
+	});
+
+	it("rejects an unknown agent without writing settings", async () => {
+		const { output, runtime } = createRuntime();
+
+		await run("/agents disable no-such-agent", runtime);
+
+		expect(cfgTaskDisabledAgents.get(runtime.settings)).toEqual([]);
+		expect(output[0]).toStartWith("Unknown agent: no-such-agent.");
 	});
 });
