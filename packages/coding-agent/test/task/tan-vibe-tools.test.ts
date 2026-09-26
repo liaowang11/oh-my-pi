@@ -95,6 +95,7 @@ it("sends a vibe-mode parent's tool schemas from its /tan clone, whose vibe call
 					signal: new AbortController().signal,
 					reportProgress: async () => {},
 					markRunning: () => {},
+					reportOutputFile: () => {},
 				});
 			return "tan-test";
 		});
