@@ -512,6 +512,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				ownerId: session.getAgentId?.() ?? undefined,
 				foreground: !startBackgrounded,
 				intent: session.getToolCallIntent?.(toolCallId),
+				toolCallId,
 			},
 		);
 
