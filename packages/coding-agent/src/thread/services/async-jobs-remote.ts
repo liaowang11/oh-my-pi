@@ -346,6 +346,7 @@ export class RemoteAsyncJobManager
 					signal: fromWireSignal(ctx.signal),
 					reportProgress: ctx.reportProgress,
 					markRunning: () => ignoreSettle(ctx.markRunning()),
+					reportOutputFile: path => ignoreSettle(ctx.reportOutputFile(path)),
 				});
 			} finally {
 				// Sent ahead of the result, so main's final widget read sees the job's last output.
@@ -363,6 +364,7 @@ export class RemoteAsyncJobManager
 			foreground: options?.foreground,
 			deliveryGroup: options?.deliveryGroup,
 			intent: options?.intent,
+			toolCallId: options?.toolCallId,
 			feed: feed?.wire(),
 			origin: options?.origin,
 			holdsRun: options?.holdsRun,
