@@ -244,3 +244,26 @@ it.skipIf(process.platform === "win32")("gives a background job the session iden
 	await manager.waitForAll();
 	expect(await Bun.file(dir.join("env.txt")).text()).toBe(`${dir.path()}|${sessionFile}|bg-env`);
 });
+
+it.skipIf(process.platform === "win32")("reports a background job's spill file once output overflows", async () => {
+	const cwd = dir.path();
+	const spill = dir.join("spill.log");
+	const job = new BashTool({
+		cwd,
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionId: () => cwd,
+		getSessionSpawns: () => "*",
+		asyncJobManager: manager,
+		settings: Settings.isolated({}),
+		allocateOutputArtifact: async () => ({ id: "spill", path: spill }),
+	});
+	const result = await job.execute("bg-spill", {
+		command: "head -c 400000 /dev/zero | tr '\\0' a",
+		timeout: 1,
+	});
+	const id = result.details?.async?.jobId;
+	if (!id) throw new Error("expected background job");
+	await manager.waitForAll();
+	expect(manager.getJob(id)?.outputFilePath).toBe(spill);
+});
