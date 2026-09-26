@@ -293,6 +293,7 @@ function serveManager(
 							signal: toWireSignal(ctx.signal),
 							reportProgress: ctx.reportProgress,
 							markRunning: ctx.markRunning,
+							reportOutputFile: ctx.reportOutputFile,
 							pushFeed: feed ? delta => feed.apply(delta, true) : undefined,
 						};
 						return run(wire);

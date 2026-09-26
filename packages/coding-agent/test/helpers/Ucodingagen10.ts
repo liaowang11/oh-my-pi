@@ -343,6 +343,7 @@ export async function runTanJob(parent: AgentSession, assignment: string) {
 				signal: new AbortController().signal,
 				reportProgress: async () => {},
 				markRunning: () => {},
+				reportOutputFile: () => {},
 			});
 		return "tan-test";
 	});
