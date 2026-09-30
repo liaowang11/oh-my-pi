@@ -97,7 +97,7 @@ import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
-import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
+import type { SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
 import { loadSessionMessagesReadOnly } from "../../session/session-loader";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
@@ -1303,9 +1303,13 @@ export class AcpAgent implements Agent {
 		for (const record of this.#sessions.values()) {
 			await record.session.sessionManager.flush();
 		}
-		// An unprompted session/new stub is not history; load by id still finds it.
-		const sessions = (await this.#listStoredSessions(params.cwd ?? undefined)).filter(
-			session => !isEmptySession(session),
+		// Picker view: untitled 0-turn stubs are hidden but still loadable by id.
+		const listing = params.cwd
+			? await SessionManager.listForPicker(params.cwd)
+			: await SessionManager.listAllForPicker();
+		// The picker's first pass holds only title-indexed rows; a listing needs the full scan.
+		const sessions = (await listing.complete).sort(
+			(left, right) => right.modified.getTime() - left.modified.getTime(),
 		);
 		const offset = this.#parseCursor(params.cursor ?? undefined);
 		const paged = sessions.slice(offset, offset + SESSION_PAGE_SIZE);
@@ -2056,12 +2060,8 @@ export class AcpAgent implements Agent {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
 		);
-		try {
-			await session.sessionManager.ensureOnDisk();
-		} catch (error) {
-			await this.#disposeStandaloneSession(session);
-			throw error;
-		}
+		// The session file stays lazy (written with the first assistant message),
+		// so a session/new that is never prompted leaves nothing on disk.
 		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, undefined, eventBus);
 	}
 
@@ -2384,6 +2384,8 @@ export class AcpAgent implements Agent {
 			if (isPromptTurnInFlight(loaded.promptTurn)) {
 				throw new Error(`ACP session fork is unavailable while a prompt is in progress: ${sessionId}`);
 			}
+			// A live session may not be written yet; forking needs a source file.
+			await loaded.session.sessionManager.ensureOnDisk();
 			await loaded.session.sessionManager.flush();
 			const sessionPath = loaded.session.sessionManager.getSessionFile();
 			if (!sessionPath) {

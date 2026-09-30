@@ -1290,7 +1290,7 @@ export class SessionManager {
 	 * Armed only when this manager observed a draft sidecar lifecycle that
 	 * materialized an otherwise metadata-only session file, or by
 	 * dropOnCloseIfEmpty() (ACP session/close). Other explicit ensureOnDisk()
-	 * records (ACP session/new, handoff) must survive close().
+	 * records (ACP fork sources, handoff) must survive close().
 	 */
 	#draftOnlySessionCleanupArmed = false;
 
@@ -3626,8 +3626,8 @@ export class SessionManager {
 	}
 
 	/**
-	 * Force the session onto disk even with no assistant message yet (ACP
-	 * session/new must create a discoverable file immediately).
+	 * Force the session onto disk even with no assistant message yet (e.g. an
+	 * ACP fork source that has not been answered yet).
 	 */
 	async ensureOnDisk(): Promise<void> {
 		using _writer = this.#moveWriter.enter();
@@ -3835,8 +3835,7 @@ export class SessionManager {
 	 * Drop only session files that this manager saw materialized for a draft and
 	 * that still contain no durable conversation or extension state, or that
 	 * dropOnCloseIfEmpty() marked (ACP session/close). Other explicit
-	 * ensureOnDisk() records (an ACP session/new until its session/close,
-	 * handoff) stay resumable.
+	 * ensureOnDisk() records (ACP fork sources, handoff) stay resumable.
 	 */
 	async #dropIfEmptyAndNoDraft(): Promise<void> {
 		if (!this.#draftOnlySessionCleanupArmed) return;
