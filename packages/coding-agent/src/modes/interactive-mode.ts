@@ -250,6 +250,7 @@ import {
 import type { VersionUpdate } from "./view-model/prompt/welcome";
 import type { HookSelectorSlider } from "./view-model/overlays/hook-selector";
 import type { RewindOpen } from "./view-model/overlays/rewind-selector";
+import { enterVibeMode, exitVibeMode, vibeParentSessionOf } from "../vibe/mode";
 import {
 	type PlanReviewAnnotationState,
 	type PlanReviewOverlayChoice,
@@ -4468,17 +4469,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#vibeParentSession(): VibeParentSession {
-		return {
-			getAgentId: () => this.session.getAgentId() ?? null,
-			getSessionId: () => this.sessionManager.getSessionId(),
-			getSessionFile: () => this.sessionManager.getSessionFile() ?? null,
-			sessionManager: this.sessionManager,
-			asyncJobManager: this.session.asyncJobManager,
-			settings: this.session.settings,
-			// Restored workers resolve against this session's active model, not the settings default.
-			getActiveModelString: () =>
-				this.session.model ? formatModelStringWithRouting(this.session.model) : undefined,
-		};
+		return vibeParentSessionOf(this.session);
 	}
 
 	async #quiesceVibeForSessionSwitch(): Promise<void> {
@@ -5713,24 +5704,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.planModeEnabled) return this.showWarning("Exit plan mode first.");
 		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
 
-		const vibeRegistry = VibeSessionRegistry.global();
-		const ownerScope = vibeRegistry.ownerScope(this.#vibeParentSession());
-		vibeRegistry.activateScope(ownerScope);
-		// A vibe -> vibe switch passes the target's recorded pre-vibe toolset (the live one is already reduced).
-		const previousTools = options?.previousTools ?? this.session.getEnabledToolNames();
-		const vibeBaseTools = ["read"];
-		if (this.session.hasBuiltInTool("todo")) vibeBaseTools.push("todo");
+		// A vibe -> vibe session switch passes `previousTools` from the target's own
+		// mode_change entry: the live set is by then the reduced vibe set.
+		// The entry runs as a stored promise so a concurrent /vibe joins it
+		// above instead of dispatching on the stale toolset. The first caller
+		// awaits it below, so a failure is always observed (no unhandled
+		// rejection) and propagates to every joiner, dropping their prompts.
 		const entry = (async () => {
-			await this.session.activateVibeTools(vibeBaseTools);
-			this.#vibeModePreviousTools = previousTools;
-			this.#vibeModeOwnerScope = ownerScope;
+			const handle = await enterVibeMode(this.session, options);
+			this.#vibeModePreviousTools = handle.previousTools;
+			this.#vibeModeOwnerScope = handle.ownerScope;
 			this.vibeModeEnabled = true;
 			// The injected context changes: suppress the predictable cache-miss marker on the next turn.
 			this.lastAssistantUsage = undefined;
-			this.session.setVibeModeState({ enabled: true });
-			if (this.session.isStreaming) await this.session.sendVibeModeContext({ deliverAs: "steer" });
 			this.#updateVibeModeStatus();
-			if (options?.persistModeChange !== false) this.sessionManager.appendModeChange("vibe", { previousTools });
 			this.showStatus(
 				"Vibe mode enabled. You direct fast/good worker sessions; toolset is read + optional parent Todo + vibe tools.",
 				feedback.state,
@@ -5745,15 +5732,14 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async #exitVibeMode(): Promise<void> {
-		if (!this.vibeModeEnabled) return;
-		// Drain paused: a queued message must not restart on the still-live vibe tools (#8326).
-		let killed = 0;
-		await this.session.withQueueDrainPaused(async () => {
-			if (this.session.isStreaming) await this.session.abort();
-			killed = await VibeSessionRegistry.global().killAll(this.#vibeParentSession(), this.#vibeModeOwnerScope);
-			await this.session.deactivateVibeTools(this.#vibeModePreviousTools ?? []);
-			this.session.setVibeModeState(undefined);
-		});
+		if (!this.vibeModeEnabled) {
+			return;
+		}
+		const ownerScope = this.#vibeModeOwnerScope;
+		const killed = await exitVibeMode(
+			this.session,
+			ownerScope ? { ownerScope, previousTools: this.#vibeModePreviousTools ?? [] } : undefined,
+		);
 		this.vibeModeEnabled = false;
 		this.#vibeModePreviousTools = undefined;
 		this.#vibeModeOwnerScope = undefined;

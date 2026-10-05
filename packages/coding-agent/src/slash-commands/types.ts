@@ -104,7 +104,7 @@ export interface SlashCommandRuntime {
 	/** The host's live MCP manager (ACP keeps one for client-declared servers that live in no config file). */
 	mcpManager?: MCPManager | undefined;
 	/** ACP host mode switch; absent from the RPC text-command host. */
-	setAcpMode?: (modeId: "default" | "plan") => Promise<void>;
+	setAcpMode?: (modeId: "default" | "plan" | "vibe") => Promise<void>;
 	notifyTitleChanged?: () => Promise<void> | void;
 	notifySessionPinChanged?: (sessionId: string, pinned: boolean) => Promise<void> | void;
 	/**
