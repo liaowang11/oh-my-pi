@@ -379,6 +379,7 @@ function resolvePresetDefault(
  * Switch the session to preset `name`: record it as the session's preset (dropping
  * `--model`/`--smol` role overrides and the session's own edits), then switch the live
  * model and thinking level. `clear` leaves the preset for config roles alone.
+ * With `sessionOnly`, the configured default for new sessions is left untouched.
  *
  * The default is checked against the scope the switched roles yield before anything
  * changes. A live switch that still fails afterwards is reported as `failed`, never as
@@ -388,10 +389,11 @@ export async function applyModelPreset(
 	settings: Settings,
 	session: ModelPresetSession,
 	name: string | undefined,
+	options?: { sessionOnly?: boolean },
 ): Promise<ModelPresetSwitchResult> {
 	const release = await acquireModelRoleMutation();
 	try {
-		return await applyModelPresetLocked(settings, session, name);
+		return await applyModelPresetLocked(settings, session, name, options?.sessionOnly === true);
 	} finally {
 		release();
 	}
@@ -401,6 +403,7 @@ async function applyModelPresetLocked(
 	settings: Settings,
 	session: ModelPresetSession,
 	name: string | undefined,
+	sessionOnly: boolean,
 ): Promise<ModelPresetSwitchResult> {
 	if (name !== undefined) {
 		const lookup = getModelPreset(settings, name);
@@ -415,7 +418,7 @@ async function applyModelPresetLocked(
 
 	cfgModelRoles.clearOverride(settings);
 	session.setModelPreset(target);
-	if (cfgModelRoleStorage.get(settings) !== "session") {
+	if (!sessionOnly && cfgModelRoleStorage.get(settings) !== "session") {
 		if (name === undefined) cfgModelPreset.unset(settings);
 		else cfgModelPreset.set(settings, name);
 	}
