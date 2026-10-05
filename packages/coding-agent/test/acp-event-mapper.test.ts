@@ -134,6 +134,11 @@ class ReplayTestSession {
 	}
 	getAvailableModels = () => [TEST_MODEL];
 	getAvailableThinkingLevels = () => [];
+	isFastModeEnabled = () => false;
+	isUltrafastModeEnabled = () => false;
+	isAdvisorEnabled = () => false;
+	getAdvisorStats = () => ({ configured: false, active: false });
+	getVibeModeState = () => undefined;
 	getPlanModeState = () => undefined;
 	setClientBridge = () => {};
 	setMcpServerInstructionsSource = () => {};

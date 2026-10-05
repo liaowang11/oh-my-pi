@@ -200,7 +200,8 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 	{ cmd: "/jobs", out: ["background jobs"], setup: t => (t.runtime.session.getAsyncJobSnapshot = emptySnapshot) },
 	{ cmd: "/jobs kill", out: ["Usage: /jobs kill <id>|all"] },
 	{ cmd: "/dump", out: ["No messages"] },
-	{ cmd: "/model", out: ["No model"] },
+	// ACP /model lists every role, grouped by chat vs. kind.
+	{ cmd: "/model", out: ["Chat models:", "default: (unset)", "Other models:", "speech: (unset)"] },
 	{
 		cmd: "/model",
 		out: ["anthropic/claude-opus-4-5"],
@@ -1209,5 +1210,77 @@ describe("/agents", () => {
 
 		expect(cfgTaskDisabledAgents.get(runtime.settings)).toEqual([]);
 		expect(output[0]).toStartWith("Unknown agent: no-such-agent.");
+	});
+});
+
+// /model role: session-scoped role assignment (never touches global/project settings)
+describe("/model role", () => {
+	it("model role bogus: rejects an unknown role", async () => {
+		const { output, runtime } = createRuntime();
+
+		const result = await run("/model role bogus", runtime);
+
+		// A usage error is `failed: true`, so `omp -p` exits nonzero for it.
+		expect(result).toEqual({ consumed: true, failed: true });
+		expect(output[0]).toContain("Unknown role: bogus");
+	});
+
+	it("model role smol: shows unset when the role has no configured model", async () => {
+		const { output, runtime } = createRuntime();
+
+		const result = await run("/model role smol", runtime);
+
+		expect(result).toEqual({ consumed: true });
+		expect(output[0]).toBe("smol: (unset)");
+	});
+
+	it("model role smol <selector>: sets a runtime-only override, never persisted", async () => {
+		const { output, runtime, session } = createRuntime();
+		session.getAvailableModels = () => [{ provider: "openai", id: "gpt-5.2" }];
+
+		const result = await run("/model role smol openai/gpt-5.2", runtime);
+
+		expect(result).toEqual({ consumed: true });
+		expect(output[0]).toContain("smol model set to openai/gpt-5.2 for this session.");
+		expect(runtime.settings.getModelRole("smol")).toBe("openai/gpt-5.2");
+		expect(runtime.settings.getGlobalModelRole("smol")).toBeUndefined();
+		expect(runtime.settings.getProjectModelRole("smol")).toBeUndefined();
+	});
+
+	it("model role speech <selector>: resolves against the role's own model kind", async () => {
+		const { output, runtime, session } = createRuntime();
+		session.getAvailableModels = () => [
+			{ provider: "anthropic", id: "claude-opus-4-5" },
+			{ provider: "local", id: "kokoro", kind: "tts" } as never,
+		];
+
+		const result = await run("/model role speech local/kokoro", runtime);
+
+		expect(result).toEqual({ consumed: true });
+		expect(output[0]).toContain("speech model set to local/kokoro for this session.");
+		expect(runtime.settings.getModelRole("speech")).toBe("local/kokoro");
+	});
+
+	it("model role smol clear: reverts the session-only override", async () => {
+		const { output, runtime, session } = createRuntime();
+		session.getAvailableModels = () => [{ provider: "openai", id: "gpt-5.2" }];
+		await run("/model role smol openai/gpt-5.2", runtime);
+		expect(runtime.settings.getModelRole("smol")).toBe("openai/gpt-5.2");
+
+		const result = await run("/model role smol clear", runtime);
+
+		expect(result).toEqual({ consumed: true });
+		expect(output[1]).toContain("smol role cleared for this session.");
+		expect(runtime.settings.getModelRole("smol")).toBeUndefined();
+	});
+
+	it("model role default clear: rejected — the default role has no unset state", async () => {
+		const { output, runtime } = createRuntime();
+
+		const result = await run("/model role default clear", runtime);
+
+		// A refusal is `failed: true`, so `omp -p` exits nonzero for it.
+		expect(result).toEqual({ consumed: true, failed: true });
+		expect(output[0]).toContain("can't be cleared");
 	});
 });

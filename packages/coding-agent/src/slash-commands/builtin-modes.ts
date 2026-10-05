@@ -6,8 +6,16 @@ import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import {
+	CHAT_MODEL_ROLE_IDS,
+	KIND_ROLE_IDS,
+	getKnownRoleIds,
+	getRoleInfo,
+	roleCandidatePool,
+} from "../config/model-roles";
+import {
 	formatModelString,
 	getModelMatchPreferences,
+	resolveConfiguredRoleModel,
 	type ResolveCliModelResult,
 	resolveCliModel,
 	splitCliModelSpeed,
@@ -44,11 +52,18 @@ import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
 import { handleAcpGoalCommand, handleAcpGuidedGoalCommand } from "./helpers/goal";
-import { parseSubcommand, usage } from "./helpers/parse";
+import { commandConsumed, parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
 import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
 import { buildArgumentCompletions, buildEffortArgumentCompletions } from "./builtin-completions";
-import type { SlashCommandResult, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
+import type {
+	ParsedSlashCommand,
+	SlashCommandHandler,
+	SlashCommandResult,
+	SlashCommandRuntime,
+	SlashCommandSpec,
+	TuiSlashCommandRuntime,
+} from "./types";
 import { cfgComputerEnabled, cfgRatchetEnabled } from "../tools/settings";
 import { COMPUTER_PRELUDE, switchPrelude } from "../eval/mentionable-preludes";
 import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings";
@@ -103,6 +118,147 @@ async function switchModelTui(selector: string, ctx: InteractiveModeContext): Pr
 	}
 	if (warning) ctx.showStatus(warning);
 	await ctx.switchSessionModel(model, thinkingLevel, speed);
+}
+
+/** Candidate pool for `role`: the `default`-role scope above, else the role's own model-kind pool. */
+function roleModelPool(role: string, session: AgentSession, settings: Settings): Model[] {
+	if (role === "default") {
+		const scoped = session.scopedModels.map(entry => entry.model);
+		return scoped.length > 0 ? scoped : session.modelRegistry.getAvailable();
+	}
+	return roleCandidatePool(role, settings, session.modelRegistry);
+}
+
+/** Resolve a `/model role <role> <selector>` selector against that role's candidate pool. */
+function resolveRoleModelSelector(
+	role: string,
+	selector: string,
+	session: AgentSession,
+	settings: Settings,
+): ResolveCliModelResult {
+	if (role === "default") return resolveSessionModelSelector(selector, session, settings);
+	return resolveCliModel({
+		cliModel: selector,
+		modelRegistry: session.modelRegistry,
+		availableModels: roleModelPool(role, session, settings),
+		settings,
+		preferences: getModelMatchPreferences(settings),
+	});
+}
+
+/** The model currently effective for `role`, formatted for display. */
+function effectiveRoleModelLabel(role: string, session: AgentSession, settings: Settings): string {
+	if (role === "default") {
+		return session.model ? formatModelString(session.model) : "(unset)";
+	}
+	const raw = settings.getModelRole(role);
+	if (!raw) return "(unset)";
+	const resolved = resolveConfiguredRoleModel(role, settings, session.modelRegistry);
+	return resolved.model ? formatModelString(resolved.model) : `${raw} (unresolved)`;
+}
+
+function formatRoleLine(role: string, session: AgentSession, settings: Settings): string {
+	return `${role}: ${effectiveRoleModelLabel(role, session, settings)}`;
+}
+
+/** Chat-kind roles, then kind-specific roles (image/web/speech/dictation/judge), for `/model`'s grouped listing. */
+function modelListingGroups(settings: Settings): Array<{ label: string; roles: string[] }> {
+	const chat: string[] = [...CHAT_MODEL_ROLE_IDS];
+	const kind: string[] = [...KIND_ROLE_IDS];
+	for (const role of getKnownRoleIds(settings)) {
+		if (chat.includes(role) || kind.includes(role)) continue;
+		(getRoleInfo(role, settings).section === "kind" ? kind : chat).push(role);
+	}
+	return [
+		{ label: "Chat models", roles: chat },
+		{ label: "Other models", roles: kind },
+	];
+}
+
+function formatModelRoleListing(session: AgentSession, settings: Settings): string {
+	return modelListingGroups(settings)
+		.map(
+			group =>
+				`${group.label}:\n${group.roles.map(role => `  ${formatRoleLine(role, session, settings)}`).join("\n")}`,
+		)
+		.join("\n\n");
+}
+
+/**
+ * `/model role <role> [selector|clear]`: text-mode, session-scoped counterpart
+ * to the TUI's role-assignment model hub. `default` is special: it is the live
+ * session model (set via `session.setModel`, never persisted here — matching
+ * the existing bare `/model <selector>` behavior), so it can't be "cleared"
+ * the way other roles can. Every other role only ever writes the runtime
+ * override layer (`settings.overrideModelRoles` / `clearModelRoleOverride`),
+ * never global or project settings.
+ */
+async function handleModelRoleSubcommand(rest: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+	const trimmed = rest.trim();
+	if (!trimmed) {
+		await runtime.output(formatModelRoleListing(runtime.session, runtime.settings));
+		return commandConsumed();
+	}
+
+	const spaceIdx = trimmed.search(/\s/);
+	const role = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase();
+	const value = spaceIdx === -1 ? "" : trimmed.slice(spaceIdx + 1).trim();
+	if (!getKnownRoleIds(runtime.settings).includes(role)) {
+		return usage(`Unknown role: ${role}. Use /model to list known roles.`, runtime);
+	}
+
+	if (!value) {
+		await runtime.output(formatRoleLine(role, runtime.session, runtime.settings));
+		return commandConsumed();
+	}
+
+	if (value.toLowerCase() === "clear" || value.toLowerCase() === "unset" || value.toLowerCase() === "reset") {
+		if (role === "default") {
+			return usage("The default role can't be cleared; use /model <selector> to switch it.", runtime);
+		}
+		runtime.settings.clearModelRoleOverride(role);
+		await runtime.notifyConfigChanged?.();
+		await runtime.output(`${role} role cleared for this session.`);
+		return commandConsumed();
+	}
+
+	const resolved = resolveRoleModelSelector(role, value, runtime.session, runtime.settings);
+	if (!resolved.model) {
+		return usage(resolved.error ?? `Unknown model: ${value}`, runtime);
+	}
+	try {
+		if (role === "default") {
+			await runtime.session.setModel(resolved.model);
+			if (resolved.thinkingLevel !== undefined) runtime.session.setThinkingLevel(resolved.thinkingLevel);
+			await runtime.notifyTitleChanged?.();
+		} else {
+			runtime.settings.overrideModelRoles({ [role]: value });
+		}
+		await runtime.output(`${role} model set to ${formatModelString(resolved.model)} for this session.`);
+		await runtime.notifyConfigChanged?.();
+		return commandConsumed();
+	} catch (err) {
+		return usage(`Failed to set model: ${errorMessage(err)}`, runtime);
+	}
+}
+
+/** Shared `/model <selector>` body: resolve and apply a default-role selector, session-only. */
+async function applyDefaultModelSelector(selector: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+	const { model: match, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
+	if (!match) {
+		return usage(
+			`Unknown model: ${selector}. Use ACP \`session/setModel\` for picker-driven selection or list available models with /model.`,
+			runtime,
+		);
+	}
+	const speedError = speed && modelSpeedError(match, speed);
+	if (speedError) return usage(speedError, runtime);
+	return changeModel(runtime, "Failed to set model", async () => {
+		await runtime.session.setModel(match);
+		if (thinkingLevel !== undefined) runtime.session.setThinkingLevel(thinkingLevel);
+		if (speed) runtime.session.setModelSpeed(speed);
+		return `Model set to ${match.provider}/${match.id}.`;
+	});
 }
 
 type ResolvedModel = { model: Model<Api>; thinkingLevel: ResolveCliModelResult["thinkingLevel"] };
@@ -166,6 +322,19 @@ function speedTierEnabled(
 
 const completeToggle = buildArgumentCompletions(subcommands({ on: "Enable this mode", off: "Disable this mode" }));
 
+/** `replyHandlers` whose ACP handler also refreshes the host's config options after a reply. */
+function notifyConfigAfterReply(handlers: ReturnType<typeof replyHandlers>): ReturnType<typeof replyHandlers> {
+	const handle = handlers.handle!;
+	return {
+		...handlers,
+		handle: (async (command: ParsedSlashCommand, runtime: SlashCommandRuntime) => {
+			const result = await handle(command, runtime);
+			if (result === undefined) await runtime.notifyConfigChanged?.();
+			return result;
+		}) as SlashCommandHandler,
+	};
+}
+
 /** Fast and Ultrafast toggle their own tier; the legacy `/fast ultra` always enables Ultrafast. */
 function speedToggle(name: "fast" | "ultrafast", description: string): SlashCommandSpec {
 	const label = name === "ultrafast" ? "Ultrafast" : "Fast";
@@ -184,34 +353,36 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 			if (!isLocalAgentSession(session)) return description;
 			return `${label}: ${speedTierEnabled(session, name === "ultrafast") ? "on" : "off"}`;
 		},
-		...replyHandlers(
-			`Usage: /${name} [on|off]\nCheck status with /session info.`,
-			(args, session) => {
-				const arg = args.toLowerCase();
-				const legacyUltra = name === "fast" && arg === "ultra";
-				const ultra = name === "ultrafast" || legacyUltra;
-				const tier = legacyUltra ? "Ultrafast" : label;
-				const ultrafastEnabled = session.isUltrafastModeEnabled();
-				const enabled = speedTierEnabled(session, ultra);
-				const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
-				if (enable === undefined) return undefined;
-				const applied = ultra
-					? (!enable && !ultrafastEnabled) || session.setUltrafastMode(enable)
-					: session.setFastMode(enable);
-				const model = session.model;
-				if (!applied) {
-					let error = `${tier} is unavailable for ${model?.id ?? "the current model"}.`;
-					if (ultra && model && realizesServiceTierSetting("priority", model)) {
-						error += session.isFastModeActive() ? " Fast is already on." : " Use /fast on.";
+		...notifyConfigAfterReply(
+			replyHandlers(
+				`Usage: /${name} [on|off]\nCheck status with /session info.`,
+				(args, session) => {
+					const arg = args.toLowerCase();
+					const legacyUltra = name === "fast" && arg === "ultra";
+					const ultra = name === "ultrafast" || legacyUltra;
+					const tier = legacyUltra ? "Ultrafast" : label;
+					const ultrafastEnabled = session.isUltrafastModeEnabled();
+					const enabled = speedTierEnabled(session, ultra);
+					const enable = toggleTarget(legacyUltra ? "on" : arg, enabled);
+					if (enable === undefined) return undefined;
+					const applied = ultra
+						? (!enable && !ultrafastEnabled) || session.setUltrafastMode(enable)
+						: session.setFastMode(enable);
+					const model = session.model;
+					if (!applied) {
+						let error = `${tier} is unavailable for ${model?.id ?? "the current model"}.`;
+						if (ultra && model && realizesServiceTierSetting("priority", model)) {
+							error += session.isFastModeActive() ? " Fast is already on." : " Use /fast on.";
+						}
+						return { error };
 					}
-					return { error };
-				}
-				if (ultra && enable && model && session.effectiveServiceTier(model) === "priority") {
-					return { result: `Ultrafast is unavailable on ${model.id}; fell back to Fast.` };
-				}
-				return `${tier} mode ${enable ? "enabled" : "disabled"}.`;
-			},
-			feedback.state,
+					if (ultra && enable && model && session.effectiveServiceTier(model) === "priority") {
+						return { result: `Ultrafast is unavailable on ${model.id}; fell back to Fast.` };
+					}
+					return `${tier} mode ${enable ? "enabled" : "disabled"}.`;
+				},
+				feedback.state,
+			),
 		),
 	};
 }
@@ -480,7 +651,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		aliases: ["models"],
 		icon: "model",
 		description: "Switch model for this session",
-		acpDescription: "Show current model selection",
+		acpDescription: "Show or switch models per role, session-scoped",
+		acpInputHint: "[selector|role <role> [selector|clear]]",
+		subcommands: [{ name: "role", description: "Show or set a role's model", usage: "<role> [selector|clear]" }],
 		inlineHint: "[model]",
 		allowArgs: true,
 		modelArgument: true,
@@ -490,22 +663,19 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				await outputCurrentModel(runtime);
 				return;
 			}
-			const selector = command.args.trim();
-			const { model: match, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
-			if (!match) {
-				return usage(
-					`Unknown model: ${selector}. Use ACP \`session/setModel\` for picker-driven selection or list available models with /model.`,
-					runtime,
-				);
+			return applyDefaultModelSelector(command.args.trim(), runtime);
+		},
+		handleAcp: async (command, runtime) => {
+			const trimmed = command.args.trim();
+			if (!trimmed) {
+				await runtime.output(formatModelRoleListing(runtime.session, runtime.settings));
+				return commandConsumed();
 			}
-			const speedError = speed && modelSpeedError(match, speed);
-			if (speedError) return usage(speedError, runtime);
-			return changeModel(runtime, "Failed to set model", async () => {
-				await runtime.session.setModel(match);
-				if (thinkingLevel !== undefined) runtime.session.setThinkingLevel(thinkingLevel);
-				if (speed) runtime.session.setModelSpeed(speed);
-				return `Model set to ${match.provider}/${match.id}.`;
-			});
+
+			const roleMatch = /^role\b\s*(.*)$/is.exec(trimmed);
+			if (roleMatch) return handleModelRoleSubcommand(roleMatch[1] ?? "", runtime);
+
+			return applyDefaultModelSelector(trimmed, runtime);
 		},
 		handleTui: async (command, runtime) => {
 			clearSubmittedText(runtime);

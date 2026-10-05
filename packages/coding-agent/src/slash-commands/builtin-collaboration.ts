@@ -181,6 +181,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			const { verb, rest } = parseSubcommand(command.args);
 			if (ADVISOR_TOGGLES.includes(verb)) {
 				await runtime.output(await toggleAdvisor(verb, session, text => runtime.output(text)));
+				await runtime.notifyConfigChanged?.();
 			} else if (verb === "status") await runtime.output(session.formatAdvisorStatus());
 			else if (verb === "dump") {
 				const text = session.formatAdvisorHistoryAsText({ compact: rest.toLowerCase() !== "raw" });

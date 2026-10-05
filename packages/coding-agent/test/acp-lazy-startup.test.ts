@@ -121,6 +121,11 @@ class LazyFakeSession {
 	subscribe = () => () => {};
 	registerSessionChangeCallback = () => () => {};
 	getContextUsage = () => undefined;
+	isFastModeEnabled = () => false;
+	isUltrafastModeEnabled = () => false;
+	isAdvisorEnabled = () => false;
+	getAdvisorStats = () => ({ configured: false, active: false });
+	getVibeModeState = () => undefined;
 	getPlanModeState = () => undefined;
 	getActiveToolNames = (): string[] => [];
 	getAllToolNames = (): string[] => [];
