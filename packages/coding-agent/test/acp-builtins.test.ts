@@ -31,6 +31,21 @@ type FakeModel = { provider: string; api?: string; id: string; contextWindow?: n
 const CONSUMED = { consumed: true } as const;
 const FAILED = { consumed: true, failed: true } as const;
 
+function emptySessionStats(sessionId: string): SessionStats {
+	return {
+		sessionFile: undefined,
+		sessionId,
+		userMessages: 0,
+		assistantMessages: 0,
+		toolCalls: 0,
+		toolResults: 0,
+		totalMessages: 0,
+		tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		premiumRequests: 0,
+		cost: 0,
+	};
+}
+
 function createRuntime() {
 	const settings = Settings.isolated();
 	const output: string[] = [];
@@ -125,7 +140,7 @@ function createRuntime() {
 		setModel: async (_model: unknown) => {},
 		setModelTemporary: async (_model: unknown, _thinkingLevel?: string) => {},
 		setModelSpeed: (_speed: string) => true,
-		getSessionStats: (): Pick<SessionStats, "aiu"> => ({}),
+		getSessionStats: (): SessionStats => emptySessionStats("fake-session-id"),
 	};
 	return {
 		output,
@@ -349,7 +364,10 @@ describe("ACP builtin slash commands", () => {
 	it("renders provider usage reports followed by the session's own spend", async () => {
 		const { output, runtime, session } = createRuntime();
 		runtime.session.fetchUsageReports = async () => [codexReport(Date.now())];
-		session.getSessionStats = () => ({ aiu: { nano: 1_250_000_000, unknownCalls: 1 } });
+		session.getSessionStats = () => ({
+			...emptySessionStats(session.sessionId),
+			aiu: { nano: 1_250_000_000, unknownCalls: 1 },
+		});
 
 		expect(await run("/usage", runtime)).toEqual(CONSUMED);
 		expect(output[0]).toContain("Openai Codex");
@@ -681,6 +699,49 @@ describe("ACP builtin slash commands", () => {
 });
 
 describe("session lifecycle commands", () => {
+	it("/session: reports tokens, cost, and a per-model breakdown in ACP text mode", async () => {
+		const { output, session, runtime } = createRuntime();
+		const slice = (input: number, output: number, total: number, cost: number) => ({
+			tokens: { input, output, reasoning: 0, cacheRead: 2_000, cacheWrite: 300, total },
+			cost,
+		});
+		session.getSessionStats = () => ({
+			...emptySessionStats(session.sessionId),
+			sessionFile: "/tmp/sessions/fake.jsonl",
+			userMessages: 2,
+			assistantMessages: 3,
+			toolCalls: 4,
+			toolResults: 4,
+			totalMessages: 9,
+			tokens: { input: 1_130, output: 265, reasoning: 0, cacheRead: 4_000, cacheWrite: 600, total: 1_995 },
+			cost: 1.5,
+			routedModels: { "claude-opus-4-6": 2 },
+			models: [
+				{ provider: "anthropic", model: "claude-opus-4-6", calls: 2, ...slice(1_100, 250, 1_350, 1.25) },
+				{ provider: "typesafe", model: "jev-latest", calls: 1, ...slice(30, 15, 45, 0.25) },
+			],
+			subagents: { calls: 1, ...slice(0, 0, 600, 0) },
+		});
+
+		const result = await run("/session", runtime);
+
+		expect(result).toEqual({ consumed: true });
+		const text = output.join("\n");
+		expect(text).toContain("Session: fake-session-id");
+		expect(text).toContain("File: /tmp/sessions/fake.jsonl");
+		expect(text).toMatch(/Input:\s+1,130/);
+		expect(text).toMatch(/Total:\s+1,995/);
+		expect(text).toContain("Cost: 1.5000");
+		expect(text).toContain("claude-opus-4-6 ×2");
+		const modelLines = text.split("\n").filter(line => /^\s*(anthropic|typesafe)\//.test(line));
+		expect(modelLines).toHaveLength(2);
+		expect(modelLines[0]).toContain("anthropic/claude-opus-4-6");
+		expect(modelLines[0]).toContain("1,350");
+		expect(modelLines[0]).toContain("$1.2500");
+		expect(modelLines[1]).toContain("typesafe/jev-latest");
+		expect(text).toMatch(/subagents.*600/i);
+	});
+
 	it("/session delete moves the live session and keeps the next turn resumable", async () => {
 		using tempDir = TempDir.createSync("pi-acp-session-delete-");
 		const manager = SessionManager.create(tempDir.path(), tempDir.path());
