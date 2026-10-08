@@ -55,6 +55,7 @@ import {
 	resolveResetUsageTarget,
 	toResetUsageAccounts,
 } from "./helpers/reset-usage";
+import { buildSessionReportText } from "./helpers/session-report";
 import { matchSessionPinAccounts, toSessionPinAccounts } from "./helpers/session-pin";
 import { clearThen, inlineChoice, subcommands, thenClear } from "./helpers/spec-handlers";
 import { launchStatsDashboard, parseStatsDashboardArgs, type StatsDashboardArgs } from "./helpers/stats-dashboard";
@@ -491,13 +492,14 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const { session, sessionManager } = runtime;
 			const { verb, rest } = parseSubcommand(command.args);
 			if (!verb || (verb === "info" && !rest)) {
+				const model = session.model;
 				await runtime.output(
-					[
-						`Session: ${session.sessionId}`,
-						...(session.sessionName ? [`Title: ${session.sessionName}`] : []),
-						`CWD: ${runtime.cwd}`,
-						...sessionModeRows(session).map(([label, value]) => `${label}: ${value}`),
-					].join("\n"),
+					buildSessionReportText(session.getSessionStats(), {
+						title: session.sessionName,
+						cwd: runtime.cwd,
+						model: model ? `${model.provider}/${model.id}` : undefined,
+						extraRows: sessionModeRows(session),
+					}),
 				);
 				return;
 			}
