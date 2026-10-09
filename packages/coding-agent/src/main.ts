@@ -647,6 +647,8 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			// ACP defers `ask` and reserve-policy confirmation until client capabilities are known.
 			interactivePrompts: factoryOptions?.interactivePrompts,
 			deferUsageReserveConfirmation: true,
+			// ACP clients show the session title, so name sessions like the TUI does.
+			autoTitle: true,
 			enableMCP: false,
 			titleSystemPrompt,
 			eventBus,
@@ -1947,7 +1949,7 @@ export async function runRootCommand(
 		);
 		createAuthStorageSettingsSync(settingsInstance, authStorage, modelRegistry);
 		if (parsedArgs.noPty || parsedArgs.mode === "rpc-ui") Bun.env.PI_NO_PTY = "1";
-		if (parsedArgs.noTitle || isRpcMode(parsedArgs.mode) || parsedArgs.mode === "acp") Bun.env.PI_NO_TITLE = "1";
+		if (parsedArgs.noTitle || isRpcMode(parsedArgs.mode)) Bun.env.PI_NO_TITLE = "1";
 
 		logger.time("initializeWithSettings", initializeWithSettings, settingsInstance);
 
