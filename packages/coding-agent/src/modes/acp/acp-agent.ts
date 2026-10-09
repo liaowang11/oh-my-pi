@@ -436,6 +436,15 @@ type ManagedSessionRecord = {
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
 	pendingLifetimeNotifications: AcpLifetimeNotification[] | undefined;
+	// Pushes `session_info_update` as soon as a title resolves, instead of only
+	// at bootstrap/end-of-turn: auto title generation runs async and can settle
+	// after `agent_end` already fired, or after a turn with no `agent_end` at
+	// all (a fully local slash command). Installed alongside
+	// `lifetimeUnsubscribe` so it shares the same bootstrap race guard.
+	titleUnsubscribe: (() => void) | undefined;
+	// The title `#pushSessionInfoUpdate` last sent, so an unchanged one is not
+	// re-sent at every turn end or by the rename that already pushed it.
+	sentTitle: string | undefined;
 	closedError: RequestError | undefined;
 	extensionUserMessageTasks: Set<Promise<void>>;
 };
@@ -1532,16 +1541,7 @@ export class AcpAgent implements Agent {
 				await this.#waitForPromptEventHandlers(promptTurn);
 			},
 			notifyTitleChanged: async () => {
-				await this.#trackCommandDelivery(promptTurn, () =>
-					this.#connection.sessionUpdate({
-						sessionId: record.protocolSessionId,
-						update: {
-							sessionUpdate: "session_info_update",
-							title: record.session.sessionName,
-							updatedAt: new Date().toISOString(),
-						},
-					}),
-				);
+				await this.#trackCommandDelivery(promptTurn, () => this.#pushSessionInfoUpdate(record));
 			},
 			notifyConfigChanged: async options => {
 				// Once lifetime delivery is ready, model/thinking events already
@@ -2132,6 +2132,8 @@ export class AcpAgent implements Agent {
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
 			pendingLifetimeNotifications: undefined,
+			titleUnsubscribe: undefined,
+			sentTitle: undefined,
 		};
 	}
 
@@ -3144,6 +3146,11 @@ export class AcpAgent implements Agent {
 					});
 				});
 			}
+			if (!record.titleUnsubscribe) {
+				record.titleUnsubscribe = record.session.sessionManager.onSessionNameChanged(() => {
+					void this.#pushSessionInfoUpdate(record);
+				});
+			}
 			// The client may already be gone (it closed right after `session/new`): a failed write is not a crash.
 			void this.#emitBootstrapUpdates(sessionId, record).catch(error => {
 				logger.warn("Failed to emit ACP bootstrap updates", { error: String(error) });
@@ -3235,13 +3242,17 @@ export class AcpAgent implements Agent {
 		}
 
 		if (!this.#canDeliver(record, promptTurn)) return;
+		await this.#pushSessionInfoUpdate(record);
+	}
+
+	/** Sends the session's title, unless it has none or the client already has it. */
+	async #pushSessionInfoUpdate(record: ManagedSessionRecord, updatedAt = new Date().toISOString()): Promise<void> {
+		const title = record.session.sessionName;
+		if (!title || title === record.sentTitle) return;
+		record.sentTitle = title;
 		await this.#connection.sessionUpdate({
-			sessionId,
-			update: {
-				sessionUpdate: "session_info_update",
-				title: record.session.sessionName,
-				updatedAt: new Date().toISOString(),
-			},
+			sessionId: record.protocolSessionId,
+			update: { sessionUpdate: "session_info_update", title, updatedAt },
 		});
 	}
 
@@ -3885,6 +3896,7 @@ export class AcpAgent implements Agent {
 		record.lifetimeUnsubscribe?.();
 		record.commandMetadataUnsubscribe?.();
 		record.pendingLifetimeNotifications = undefined;
+		record.titleUnsubscribe?.();
 		if (record.mcpManager) {
 			try {
 				await record.mcpManager.disconnectAll();
