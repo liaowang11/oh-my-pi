@@ -379,4 +379,29 @@ describe("AgentSession auto-titling", () => {
 			setRuntimeProviderRule(provider, undefined);
 		}
 	});
+
+	it("keeps a title the user gave the session", async () => {
+		const { target, side } = createSession();
+		await target.sessionManager.setSessionName("Parent title", "user");
+
+		await target.prompt(FIRST_MESSAGE);
+
+		expect(target.sessionName).toBe("Parent title");
+		expect(side.calls).toHaveLength(0);
+	});
+
+	it.each<[string, string | undefined, string]>([
+		["the inherited title", undefined, "Parent title"],
+		["an interim title", "Interim title", "Interim title"],
+	])("titles a fork after its own first turn over %s", async (_case, interim, shown) => {
+		const { target } = createSession();
+		// A fork copies its parent's title, a user rename included.
+		await target.sessionManager.setSessionName("Parent title", "user");
+
+		await target.markTitleInherited(interim);
+		expect(target.sessionName).toBe(shown);
+		await promptTitled(target);
+
+		expect(target.sessionName).toBe(CARD_TITLE);
+	});
 });
