@@ -2249,3 +2249,43 @@ it("tags an aborted permission request as cancelled", async () => {
 	expect(await nonExecutionOf(call(AbortSignal.abort()))).toBe("cancelled");
 	pending.resolve({ outcome: "cancelled" });
 });
+
+it("cancelling a turn withdraws its open ACP permission request and tags the call cancelled", async () => {
+	const toClient = new TransformStream<AnyMessage, AnyMessage>();
+	const fromClient = new TransformStream<AnyMessage, AnyMessage>();
+	const connection = new AgentSideConnection(
+		() => ({
+			initialize: params => ({ protocolVersion: params.protocolVersion }),
+			newSession: async () => ({ sessionId: "s" }),
+			prompt: async () => ({ stopReason: "end_turn" }),
+			cancel: async () => {},
+		}),
+		{ writable: toClient.writable, readable: fromClient.readable },
+	);
+	const reader = toClient.readable.getReader();
+	const bashTool = makeFakeTool("bash");
+	session = await createSession([bashTool], {
+		bridge: createAcpClientBridge(connection, "s", {}),
+		responses: [
+			{ content: [{ type: "toolCall", id: "call-rm", name: "bash", arguments: { command: "rm -rf build" } }] },
+			{ content: ["done"] },
+		],
+	});
+	const results: unknown[] = [];
+	session.subscribe(event => {
+		if (event.type === "tool_execution_end") results.push(event.result);
+	});
+
+	const prompt = session.prompt("clean up").catch(() => {});
+	const sent = await reader.read();
+	if (sent.done || !("id" in sent.value) || !("method" in sent.value)) throw new Error("Expected a request");
+	expect(sent.value.method).toBe("session/request_permission");
+
+	await session.abort();
+	const cancel = await reader.read();
+	expect(cancel.value).toEqual({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: sent.value.id } });
+	await prompt;
+	expect(results).toEqual([expect.objectContaining({ details: { nonExecution: "cancelled" } })]);
+	expect(bashTool.executeCalls).toBe(0);
+	reader.releaseLock();
+});
