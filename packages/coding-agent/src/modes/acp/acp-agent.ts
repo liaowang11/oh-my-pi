@@ -25,6 +25,8 @@ import {
 	type ClientCapabilities,
 	type CloseSessionRequest,
 	type CloseSessionResponse,
+	type DeleteSessionRequest,
+	type DeleteSessionResponse,
 	type CreateElicitationResponse,
 	type ElicitationContentValue,
 	type ElicitationPropertySchema,
@@ -118,6 +120,7 @@ import { titleFitsSessionSlot } from "../../session/session-title-slot";
 import { loadSessionMessagesReadOnly } from "../../session/session-loader";
 import { isAgentManagedWorktree } from "../../session/session-paths";
 import { SessionManager, SessionMoveRefusedError } from "../../session/session-manager";
+import { FileSessionStorage } from "../../session/session-storage";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import type { SlashCommandHostFeature } from "../../slash-commands/types";
@@ -162,7 +165,7 @@ import {
 	mapAgentSessionEventToAcpSessionUpdates,
 	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
-import { AcpSubagentRelay, clientSupportsSubagents, subagentSessionId } from "./acp-subagents";
+import { AcpSubagentRelay, clientSupportsSubagents, isSubagentSessionId, subagentSessionId } from "./acp-subagents";
 import {
 	AIR_ASYNC_TASKS_CAPABILITY,
 	AIR_CUSTOM_ANSWER_KEY,
@@ -1454,6 +1457,7 @@ export class AcpAgent implements Agent {
 					resume: {},
 					close: {},
 					title: {},
+					delete: {},
 				},
 			},
 			// Top-level `_meta`, sibling of `agentCapabilities`: the shared ACP
@@ -1624,6 +1628,55 @@ export class AcpAgent implements Agent {
 			throw RequestError.internalError(undefined, "Session title could not be safely saved.");
 		}
 		return { title };
+	}
+
+	/**
+	 * `session/delete`, as claude-agent-acp answers it. A live session's turn is
+	 * cancelled and the session closed first, so nothing writes its transcript
+	 * again. Then a `sessionIndex` client deletes for real (an id stored nowhere
+	 * and not loaded here is -32002); an AIR client without it uses delete to
+	 * mark a session done, so it is archived instead; every other client deletes
+	 * for real, and an unknown id succeeds silently. A subagent child id is not a
+	 * stored session: a no-op. A session worktree is left in place.
+	 */
+	async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+		const { sessionId } = params;
+		if (isSubagentSessionId(sessionId)) return {};
+		return await this.#runSessionIndexOperation(async () => {
+			if (!this.#sessionIndex && isAirClient(this.#clientCapabilities)) {
+				try {
+					return await this.#setSessionArchived(sessionId, true);
+				} catch (error) {
+					if (error instanceof RequestError && error.code === -32002) return {};
+					throw error;
+				}
+			}
+			return await this.#deleteStoredSession(sessionId);
+		});
+	}
+
+	async #deleteStoredSession(sessionId: string): Promise<{ [key: string]: unknown }> {
+		const record = this.#sessions.get(sessionId);
+		const files = new Set(
+			(await findSessionFiles(sessionId)).filter(file => sessionIdFromSessionPath(file) === sessionId),
+		);
+		// Every session of the thread, or an earlier one would take the deleted one's place in the list.
+		for (const [session, thread] of await this.#threadIds(await this.#listStoredSessions())) {
+			if (thread === sessionId) files.add(session.path);
+		}
+		const liveFile = record?.session.sessionManager.getSessionFile();
+		if (liveFile) files.add(liveFile);
+		if (record) await this.#closeManagedSession(sessionId, record);
+		if (!record && files.size === 0 && this.#sessionIndex) throw sessionNotFound(sessionId);
+		const storage = new FileSessionStorage();
+		for (const file of files) {
+			try {
+				await storage.deleteSessionWithArtifacts(file);
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
+		}
+		return {};
 	}
 
 	async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
@@ -2455,6 +2508,19 @@ export class AcpAgent implements Agent {
 	 * earlier session of the thread must not bring it back.
 	 */
 	async #currentSessions(sessions: StoredSessionInfo[]): Promise<Map<string, StoredSessionInfo>> {
+		const current = new Map<string, StoredSessionInfo>();
+		for (const [session, thread] of await this.#threadIds(sessions)) {
+			const best = current.get(thread);
+			const newer =
+				!best ||
+				(isEmptySession(best) === isEmptySession(session) ? startedAfter(session, best) : isEmptySession(best));
+			if (newer) current.set(thread, session);
+		}
+		return current;
+	}
+
+	/** The ID clients know each of `sessions` by, in the given order. */
+	async #threadIds(sessions: StoredSessionInfo[]): Promise<Map<StoredSessionInfo, string>> {
 		const byId = new Map(sessions.map(session => [session.id, session]));
 		const recorded = new Map<string, string>();
 		for (const [thread, id] of Object.entries(await readAcpSessionHandles())) {
@@ -2463,16 +2529,9 @@ export class AcpAgent implements Agent {
 			// A target older than its thread was not started in it.
 			if (!first || !target || startedAfter(target, first)) recorded.set(id, thread);
 		}
-		const current = new Map<string, StoredSessionInfo>();
-		for (const session of sessions) {
-			const thread = session.threadId ?? recorded.get(session.id) ?? session.id;
-			const best = current.get(thread);
-			const newer =
-				!best ||
-				(isEmptySession(best) === isEmptySession(session) ? startedAfter(session, best) : isEmptySession(best));
-			if (newer) current.set(thread, session);
-		}
-		return current;
+		return new Map(
+			sessions.map(session => [session, session.threadId ?? recorded.get(session.id) ?? session.id] as const),
+		);
 	}
 
 	/** `sessions` as clients see them: one per thread, under the thread's ID, in the given order. */
