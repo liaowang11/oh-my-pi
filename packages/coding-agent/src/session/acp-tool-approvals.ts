@@ -2,7 +2,7 @@ import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ApprovalOutcome, ApprovalUI } from "../tools/approval";
 import { ToolAbortError } from "../tools/tool-errors";
-import { extractPermissionLocations, PERMISSION_OPTIONS } from "./acp-permission-gate";
+import { extractPermissionLocations, PERMISSION_OPTIONS, withNonExecution } from "./acp-permission-gate";
 import { type PermissionHost, requestPermissionWithSteering } from "./acp-permission-steering";
 import type { ClientBridge } from "./client-bridge";
 import type { SessionToolsHost } from "./session-tools";
@@ -107,7 +107,9 @@ export function createAcpToolApprovals(
 					options,
 					signal,
 				);
-				if (answer.outcome !== "selected") throw new ToolAbortError("Permission request cancelled");
+				if (answer.outcome !== "selected") {
+					throw withNonExecution(new ToolAbortError("Permission request cancelled"), "cancelled");
+				}
 				const kind = options.find(option => option.optionId === answer.optionId)?.kind;
 				return kind === "allow_once" ? "once" : kind === "allow_always" ? "session" : "deny";
 			}),
