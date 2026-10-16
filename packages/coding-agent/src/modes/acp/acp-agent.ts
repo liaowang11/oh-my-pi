@@ -96,7 +96,7 @@ import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
-import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
+import { bashExecutionToText, isSilentAbort, pythonExecutionToText, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import type { ModelTokenStatistics, SessionEntry, UsageStatistics } from "../../session/session-entries";
 import {
@@ -144,6 +144,7 @@ import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import type { EventBus } from "../../utils/event-bus";
 import { enterVibeMode, exitVibeMode, type VibeModeHandle, vibeParentSessionOf } from "../../vibe/mode";
 import { VibeSessionRegistry } from "../../vibe/runtime";
+import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import {
 	extractAssistantMessageText,
@@ -160,6 +161,12 @@ import {
 	withAirFields,
 	withAirMeta,
 } from "./acp-air";
+import {
+	AcpCompactionLifecycle,
+	type CompactionOutcome,
+	clientSupportsCompactionUpdates,
+	compactionReplayUpdate,
+} from "./acp-compaction";
 import {
 	clientSupportsNotices,
 	mapSessionNoticeEvent,
@@ -265,6 +272,8 @@ export const ACP_BOOTSTRAP_RACE_GUARD_MS = 50;
 const ACP_CANCEL_CLEANUP_TIMEOUT_MS = PYTHON_KERNEL_CANCEL_BUDGET_MS + 1_000;
 const ACP_ASYNC_DELIVERY_DRAIN_TIMEOUT_MS = 250;
 const ACP_ASYNC_DELIVERY_DRAIN_MAX_PASSES = 3;
+/** Auto-maintenance actions that rewrite the context; handoff and shake are not reported as compactions. */
+const COMPACTION_ACTIONS: ReadonlySet<string> = new Set(["context-full", "remote", "snapcompact"]);
 
 /**
  * `<agentDir>/acp-session-handles.json` maps ACP handles whose durable session an
@@ -557,6 +566,8 @@ type ManagedSessionRecord = {
 	sentUsage: string | undefined;
 	// Config warnings already sent as notices, so each reaches the client once.
 	sentConfigWarnings: Set<string>;
+	// Reports this session's context compactions (auto and manual /compact).
+	compaction: AcpCompactionLifecycle;
 	// Goal auto-continuation bookkeeping, same rule as the TUI: a continuation
 	// turn that did no tool work, or repeated the previous one, stops the chain
 	// until the user speaks again.
@@ -572,6 +583,11 @@ type ReplayableMessage = {
 	role: string;
 	content?: unknown;
 	display?: boolean;
+	/** `compactionSummary` messages carry their text here, not in `content`. */
+	summary?: unknown;
+	tokensBefore?: unknown;
+	tokensAfter?: unknown;
+	timestamp?: unknown;
 	errorMessage?: string;
 	toolCallId?: string;
 	toolName?: string;
@@ -1978,6 +1994,28 @@ export class AcpAgent implements Agent {
 			notifyTitleChanged: async () => {
 				await this.#trackCommandDelivery(promptTurn, () => this.#pushSessionInfoUpdate(record));
 			},
+			reportCompaction: {
+				start: () =>
+					this.#trackCommandDelivery(promptTurn, () =>
+						this.#sendQuietly(record.compaction.start("manual"), "compaction start"),
+					),
+				finish: outcome =>
+					this.#trackCommandDelivery(promptTurn, () =>
+						this.#sendQuietly(
+							record.compaction.finish(
+								outcome.status === "completed"
+									? {
+											status: "completed",
+											summary: outcome.summary,
+											preTokens: outcome.tokensBefore,
+											postTokens: outcome.tokensAfter,
+										}
+									: outcome,
+							),
+							"compaction outcome",
+						),
+					),
+			},
 			notifyConfigChanged: async options => {
 				// Once lifetime delivery is ready, model/thinking events already
 				// push the config update. Keep the pre-bootstrap explicit path.
@@ -2011,6 +2049,8 @@ export class AcpAgent implements Agent {
 			}
 			// A builtin such as /compact can change the context with no agent turn.
 			await this.#waitForPromptEventHandlers(promptTurn);
+			if (!this.#ownsSettlement(record, promptTurn)) return;
+			await record.compaction.reset();
 			if (!this.#ownsSettlement(record, promptTurn)) return;
 			await this.#pushUsageUpdate(record);
 			if (!this.#ownsSettlement(record, promptTurn)) return;
@@ -2150,6 +2190,9 @@ export class AcpAgent implements Agent {
 		promptTurn.cancelRequested = true;
 		promptTurn.abortController.abort();
 		promptTurn.unsubscribe?.();
+		// The compaction's own end event can no longer reach this turn. The send
+		// is queued now, so `cancelled` precedes the prompt response.
+		void record.compaction.reset();
 		const openToolCallIds = [...record.openToolCallIds];
 		record.openToolCallIds.clear();
 		record.toolArgsById.clear();
@@ -2748,6 +2791,10 @@ export class AcpAgent implements Agent {
 			sentTitle: undefined,
 			sentUsage: undefined,
 			sentConfigWarnings: new Set(),
+			compaction: new AcpCompactionLifecycle(
+				update => this.#connection.sessionUpdate({ sessionId: session.sessionId, update }),
+				this.#compactionReportOptions(),
+			),
 			goalContinuation: { pendingTurns: 0, previousActivity: undefined, stalled: false },
 			vibeMode: undefined,
 		};
@@ -2932,6 +2979,8 @@ export class AcpAgent implements Agent {
 			if (!settlementOwner) return;
 			await this.#waitForAcpPromptIdle(record, promptTurn);
 			if (promptTurn.cancelRequested) return;
+			await record.compaction.reset();
+			if (promptTurn.cancelRequested) return;
 			try {
 				await this.#finishGoalModeAfterTurn(record);
 			} catch (error) {
@@ -3046,6 +3095,7 @@ export class AcpAgent implements Agent {
 				await this.#flushMissedFinalAssistantText(record, event);
 				await this.#flushUnreportedTurnError(record, undefined, event);
 				await this.#finishGoalModeAfterTurn(record);
+				await record.compaction.reset();
 				record.liveMessageId = undefined;
 				record.liveMessageProgress = undefined;
 			}
@@ -3108,6 +3158,15 @@ export class AcpAgent implements Agent {
 			await delivery;
 		}
 		if (promptTurn && !this.#canDeliver(record, promptTurn)) return;
+		if (
+			(event.type === "auto_compaction_start" || event.type === "auto_compaction_end") &&
+			COMPACTION_ACTIONS.has(event.action)
+		) {
+			const delivery = this.#reportAutoCompaction(record, event);
+			onDelivery?.(delivery);
+			await delivery;
+			if (promptTurn && !this.#canDeliver(record, promptTurn)) return;
+		}
 		const notices = this.#sessionNotices(record, event);
 		// Await only when there is something to send: an idle await here would
 		// delay the usage reading below past later synchronous session events.
@@ -3124,6 +3183,49 @@ export class AcpAgent implements Agent {
 			record.toolArgsById.delete(event.toolCallId);
 		}
 		this.#clearLiveAssistantMessageAfterEvent(record, event);
+	}
+
+	#compactionReportOptions(): { presentation: "compaction_update" | "tool_call"; airClient: boolean } {
+		return {
+			presentation: clientSupportsCompactionUpdates(this.#clientCapabilities) ? "compaction_update" : "tool_call",
+			airClient: isAirClient(this.#clientCapabilities),
+		};
+	}
+
+	/** Await a report whose failure must not fail the command that triggered it. */
+	async #sendQuietly(delivery: Promise<void>, what: string): Promise<void> {
+		try {
+			await delivery;
+		} catch (error) {
+			logger.warn(`Failed to send the ACP ${what}`, { error });
+		}
+	}
+
+	/** Open or close the compaction entity of an automatic context-rewriting compaction. */
+	async #reportAutoCompaction(
+		record: ManagedSessionRecord,
+		event: Extract<AgentSessionEvent, { type: "auto_compaction_start" | "auto_compaction_end" }>,
+	): Promise<void> {
+		if (event.type === "auto_compaction_start") {
+			await record.compaction.start("automatic");
+			return;
+		}
+		let outcome: CompactionOutcome;
+		if (event.aborted) {
+			outcome = { status: "cancelled" };
+		} else if (event.skipped) {
+			outcome = { status: "cancelled", skipped: event.errorMessage ? { reason: event.errorMessage } : {} };
+		} else if (event.result) {
+			outcome = {
+				status: "completed",
+				summary: event.result.summary,
+				preTokens: event.result.tokensBefore,
+				postTokens: record.session.getContextUsage()?.tokens ?? undefined,
+			};
+		} else {
+			outcome = { status: "failed", error: event.errorMessage ?? "Compaction failed" };
+		}
+		await record.compaction.finish(outcome);
 	}
 
 	/** The session notices an event carries. */
@@ -4735,17 +4837,26 @@ export class AcpAgent implements Agent {
 				},
 			);
 		}
-		if (
-			message.role === "bashExecution" ||
-			message.role === "pythonExecution" ||
-			message.role === "compactionSummary"
-		) {
-			return this.#wrapReplayContent(
-				sessionId,
-				this.#extractReplayContent(message.content, undefined),
-				"user_message_chunk",
-				crypto.randomUUID(),
+		if (message.role === "bashExecution" || message.role === "pythonExecution") {
+			// The role fixes the shape: these come from buildSessionContext, and keep their text in fields, not `content`.
+			const text =
+				message.role === "bashExecution"
+					? bashExecutionToText(message as BashExecutionMessage)
+					: pythonExecutionToText(message as PythonExecutionMessage);
+			return this.#wrapReplayContent(sessionId, [{ type: "text", text }], "user_message_chunk", crypto.randomUUID());
+		}
+		if (message.role === "compactionSummary" && typeof message.summary === "string" && message.summary.length > 0) {
+			// Replay is terminal-only: one completed compaction at this position.
+			const update = compactionReplayUpdate(
+				`compaction:${message.timestamp}`,
+				message.summary,
+				{
+					...(typeof message.tokensBefore === "number" ? { preTokens: message.tokensBefore } : {}),
+					...(typeof message.tokensAfter === "number" ? { postTokens: message.tokensAfter } : {}),
+				},
+				this.#compactionReportOptions(),
 			);
+			return [{ sessionId, update }];
 		}
 		return [];
 	}
