@@ -1,5 +1,6 @@
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { ToolAbortError } from "../tools/tool-errors";
+import { withNonExecution } from "./acp-permission-gate";
 import type { SessionToolsHost } from "./session-tools";
 
 export type PermissionHost = Pick<SessionToolsHost, "agent" | "steeringArrivalSignal" | "steeringArrivalPromote">;
@@ -15,7 +16,7 @@ export async function requestPermissionWithSteering<T>(
 	request: (signal: AbortSignal) => Promise<T>,
 	beforeWait?: () => void | Promise<void>,
 ): Promise<T> {
-	if (signal?.aborted) throw new ToolAbortError("Permission request cancelled");
+	if (signal?.aborted) throw withNonExecution(new ToolAbortError("Permission request cancelled"), "cancelled");
 	type PermissionRaceResult = { kind: "permission"; outcome: T } | { kind: "aborted" } | { kind: "steered" };
 	const { promise: abortPromise, resolve: resolveAbort } = Promise.withResolvers<PermissionRaceResult>();
 	const onAbort = () => resolveAbort({ kind: "aborted" });
@@ -43,16 +44,24 @@ export async function requestPermissionWithSteering<T>(
 	try {
 		// The announcement may flush the journal; keep the steering window active throughout it.
 		if (beforeWait) await beforeWait();
-		if (steering.signal.aborted) throw new ToolAbortError("Permission request superseded by user steering");
-		if (signal?.aborted) throw new ToolAbortError("Permission request cancelled");
+		if (steering.signal.aborted) {
+			throw withNonExecution(new ToolAbortError("Permission request superseded by user steering"), "cancelled");
+		}
+		if (signal?.aborted) {
+			throw withNonExecution(new ToolAbortError("Permission request cancelled"), "cancelled");
+		}
 		const requestSignal = signal ? AbortSignal.any([signal, steering.signal]) : steering.signal;
 		const raced = await Promise.race([
 			request(requestSignal).then(outcome => ({ kind: "permission" as const, outcome })),
 			abortPromise,
 			steerPromise,
 		]);
-		if (raced.kind === "steered") throw new ToolAbortError("Permission request superseded by user steering");
-		if (raced.kind === "aborted" || signal?.aborted) throw new ToolAbortError("Permission request cancelled");
+		if (raced.kind === "steered") {
+			throw withNonExecution(new ToolAbortError("Permission request superseded by user steering"), "cancelled");
+		}
+		if (raced.kind === "aborted" || signal?.aborted) {
+			throw withNonExecution(new ToolAbortError("Permission request cancelled"), "cancelled");
+		}
 		return raced.outcome;
 	} finally {
 		signal?.removeEventListener("abort", onAbort);
