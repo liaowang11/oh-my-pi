@@ -83,6 +83,7 @@ import {
 	PERMISSION_OPTIONS,
 	PERMISSION_OPTIONS_BY_ID,
 	PERMISSION_REQUIRED_TOOLS,
+	withNonExecution,
 } from "./acp-permission-gate";
 import type { ClientBridge, ClientBridgePermissionOutcome } from "./client-bridge";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "./tool-approval-records";
@@ -1480,7 +1481,9 @@ export class SessionTools {
 						restrictions,
 						ctx,
 					);
-					if (acpResolved.policy === "deny") throw denyError(acpResolved, target.name);
+					if (acpResolved.policy === "deny") {
+						throw withNonExecution(denyError(acpResolved, target.name), "permission-rule");
+					}
 					if (target.name === "bash") {
 						if (acpResolved.policy === "allow") {
 							return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
@@ -1506,10 +1509,10 @@ export class SessionTools {
 					// Short-circuit on persisted decisions.
 					const persisted = cacheable ? this.#acpPermissionDecisions.get(permissionIntent.cacheKey) : undefined;
 					if (persisted === "reject_always") {
-						throw new ToolError(`Tool call rejected by user (preference)`);
+						throw withNonExecution(new ToolError(`Tool call rejected by user (preference)`), "permission-rule");
 					}
 					if (signal?.aborted) {
-						throw new ToolAbortError("Permission request cancelled");
+						throw withNonExecution(new ToolAbortError("Permission request cancelled"), "cancelled");
 					}
 					if (cfgToolInterceptorEnabled.get(this.#host.settings)) {
 						const aliases = [acpResolved.policyKey, target.customWireName].filter(
@@ -1691,11 +1694,11 @@ export class SessionTools {
 							throw new ToolAbortError("Permission request superseded by user steering");
 						}
 						if (raced.kind === "aborted" || signal?.aborted) {
-							throw new ToolAbortError("Permission request cancelled");
+							throw withNonExecution(new ToolAbortError("Permission request cancelled"), "cancelled");
 						}
 						const outcome = raced.outcome;
 						if (outcome.outcome === "cancelled") {
-							throw new ToolAbortError("Permission request cancelled");
+							throw withNonExecution(new ToolAbortError("Permission request cancelled"), "cancelled");
 						}
 						const selectedOption = PERMISSION_OPTIONS_BY_ID.get(outcome.optionId);
 						if (!selectedOption) {
@@ -1707,7 +1710,10 @@ export class SessionTools {
 							this.#acpPermissionDecisions.set(permissionIntent.cacheKey, "reject_always");
 						}
 						if (selectedOption.kind === "reject_once" || selectedOption.kind === "reject_always") {
-							throw new ToolError(`Tool call rejected by user (${target.name})`);
+							throw withNonExecution(
+								new ToolError(`Tool call rejected by user (${target.name})`),
+								selectedOption.kind === "reject_once" ? "user-rejected" : "permission-rule",
+							);
 						}
 					} catch (error) {
 						await settleApproval(false, error instanceof Error ? error.message : String(error));
