@@ -95,6 +95,38 @@ describe("AgentSession.switchSession", () => {
 		expect(sessionManager.getRecordedCwd()).toBe(recordedCwd);
 	});
 
+	it.skipIf(process.platform === "win32").each([false, true])(
+		"restores an aliased directory without requesting a cwd change (callback=%p)",
+		async withCallback => {
+			const realCwd = dir("alias-real/project");
+			const aliasCwd = `${harnessDir().join("alias-real")}/alias`;
+			fs.symlinkSync(realCwd, aliasCwd, "dir");
+			const target = SessionManager.create(realCwd, dir("alias-real/sessions"));
+			target.appendMessage({ role: "user", content: "restore through alias", timestamp: 1 });
+			await target.ensureOnDisk();
+			await target.flush();
+			const targetFile = target.getSessionFile()!;
+			const targetId = target.getSessionId();
+			await target.close();
+			const saved = await Bun.file(targetFile).text();
+			const { session, sessionManager } = await startSession(dir("alias-source"));
+			sessionManager.setCwdWithoutRelocation(aliasCwd);
+			const onCwdChange = vi.fn(async () => false);
+
+			expect(await session.switchSession(targetFile, withCallback ? { onCwdChange } : undefined)).toBe(true);
+			expect(session.sessionId).toBe(targetId);
+			expect(sessionManager.buildSessionContext().messages).toMatchObject([
+				{ role: "user", content: "restore through alias" },
+			]);
+			expect(onCwdChange).not.toHaveBeenCalled();
+			const after = await Bun.file(targetFile).text();
+			expect(after.startsWith(saved)).toBe(true);
+			for (const line of after.slice(saved.length).split("\n").filter(Boolean)) {
+				expect(JSON.parse(line)).toMatchObject({ type: "custom", customType: "session_activation" });
+			}
+		},
+	);
+
 	it("adopts a foreign replica without changing the local cwd", async () => {
 		const { session, sessionManager, sourceDir, targetDir, targetFile } = await crossProject();
 		const extraDir = dir("extra");
