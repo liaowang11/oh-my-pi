@@ -24,10 +24,17 @@ import type {
 	ClientBridgeTerminalHandle,
 } from "../../session/client-bridge";
 
+/** Observes `session/request_permission` requests while they await the client. */
+export interface AcpPermissionObserver {
+	onPermissionPending(): void;
+	onPermissionSettled(): void;
+}
+
 export function createAcpClientBridge(
 	connection: AgentSideConnection,
 	sessionId: string,
 	clientCapabilities: ClientCapabilities | undefined,
+	permissionObserver?: AcpPermissionObserver,
 ): ClientBridge {
 	const capabilities: ClientBridgeCapabilities = {
 		readTextFile: clientCapabilities?.fs?.readTextFile === true,
@@ -73,7 +80,7 @@ export function createAcpClientBridge(
 	}
 
 	bridge.requestPermission = (toolCall, options, signal) =>
-		requestPermission(connection, sessionId, toolCall, options, signal);
+		requestPermission(connection, sessionId, toolCall, options, signal, permissionObserver);
 
 	return bridge;
 }
@@ -124,6 +131,7 @@ async function requestPermission(
 	toolCall: ClientBridgePermissionToolCall,
 	options: ClientBridgePermissionOption[],
 	signal: AbortSignal | undefined,
+	observer: AcpPermissionObserver | undefined,
 ): Promise<ClientBridgePermissionOutcome> {
 	const update: ToolCallUpdate = {
 		toolCallId: toolCall.toolCallId,
@@ -148,16 +156,22 @@ async function requestPermission(
 		return { outcome: "cancelled" };
 	}
 	const { promise, cancel } = connection.requestPermissionWithCancel(request);
+	observer?.onPermissionPending();
+	const settleObserver = () => observer?.onPermissionSettled();
 	if (!signal) {
-		const response = await promise;
-		return permissionOutcomeFromResponse(response, options);
+		try {
+			const response = await promise;
+			return permissionOutcomeFromResponse(response, options);
+		} finally {
+			settleObserver();
+		}
 	}
-	const cancelled = Promise.withResolvers<void>();
-	const onCancel = () => {
+	const withdrawn = Promise.withResolvers<void>();
+	const onWithdraw = () => {
 		cancel();
-		cancelled.resolve();
+		withdrawn.resolve();
 	};
-	signal.addEventListener("abort", onCancel, { once: true });
+	signal.addEventListener("abort", onWithdraw, { once: true });
 	try {
 		const winner = await Promise.race([
 			promise.then(
@@ -170,7 +184,7 @@ async function requestPermission(
 						? { kind: "cancelled" as const }
 						: { kind: "error" as const, error },
 			),
-			cancelled.promise.then(() => ({ kind: "cancelled" as const })),
+			withdrawn.promise.then(() => ({ kind: "cancelled" as const })),
 		]);
 		if (winner.kind === "cancelled") {
 			return { outcome: "cancelled" };
@@ -180,7 +194,8 @@ async function requestPermission(
 		}
 		return permissionOutcomeFromResponse(winner.response, options);
 	} finally {
-		signal.removeEventListener("abort", onCancel);
+		signal.removeEventListener("abort", onWithdraw);
+		settleObserver();
 	}
 }
 
