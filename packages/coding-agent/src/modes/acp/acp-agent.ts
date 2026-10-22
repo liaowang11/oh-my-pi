@@ -107,7 +107,7 @@ import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
-import type { SessionEntry, UsageStatistics } from "../../session/session-entries";
+import type { ModelTokenStatistics, SessionEntry, UsageStatistics } from "../../session/session-entries";
 import {
 	findSessionFiles,
 	readSessionInfo,
@@ -346,6 +346,7 @@ type PromptTurnState = {
 	 */
 	inheritedForeignTurn: boolean;
 	usageBaseline: UsageStatistics;
+	modelUsageBaseline: Map<string, ModelTokenStatistics>;
 	unsubscribe: (() => void) | undefined;
 	resolve: (value: PromptResponse) => void;
 	reject: (reason?: unknown) => void;
@@ -555,6 +556,9 @@ type ManagedSessionRecord = {
 	// updates; set only when the client advertises AIR `asyncTasks` and the
 	// session owns a job manager. Released in `#disposeSessionRecord`.
 	asyncTaskRelay: AcpAsyncTaskRelay | undefined;
+	// The `usage_update` values last sent, so a reading that did not change
+	// since the last assistant message, compaction, or bootstrap is not repeated.
+	sentUsage: string | undefined;
 	// Goal auto-continuation bookkeeping, same rule as the TUI: a continuation
 	// turn that did no tool work, or repeated the previous one, stops the chain
 	// until the user speaks again.
@@ -649,6 +653,33 @@ function taskResultSubagents(details: unknown): Array<{ id: string; description:
 }
 
 /** The idle snapshot that ends a replayed child, from its last assistant message's stop reason. */
+/** One `_meta.quota` counter set, keyed as claude-agent-acp's `quotaTokenCount`. */
+interface AcpQuotaTokenCount {
+	totalTokens: number;
+	inputTokens: number;
+	cachedInputTokens: number;
+	cachedWriteTokens: number;
+	outputTokens: number;
+	reasoningOutputTokens: number;
+}
+
+/** `_meta.quota` on a prompt response: the turn's spend, whole and per model. */
+interface AcpQuota {
+	token_count: AcpQuotaTokenCount;
+	model_usage: Array<{ model: string; token_count: AcpQuotaTokenCount }>;
+}
+
+function quotaTokenCount(tokens: ModelTokenStatistics): AcpQuotaTokenCount {
+	return {
+		totalTokens: tokens.totalTokens,
+		inputTokens: tokens.input,
+		cachedInputTokens: tokens.cacheRead,
+		cachedWriteTokens: tokens.cacheWrite,
+		outputTokens: tokens.output,
+		reasoningOutputTokens: tokens.reasoning,
+	};
+}
+
 function replayedIdleState(stopReason: string | undefined): SubagentWorkState {
 	switch (stopReason) {
 		case undefined:
@@ -1727,6 +1758,7 @@ export class AcpAgent implements Agent {
 					publishedToolCalls: new Map(),
 					inheritedForeignTurn: record.session.isStreaming,
 					usageBaseline: this.#cloneUsageStatistics(record.session.sessionManager.getUsageStatistics()),
+					modelUsageBaseline: record.session.sessionManager.getModelUsageStatistics(),
 					unsubscribe: undefined,
 					resolve: pendingPrompt.resolve,
 					reject: pendingPrompt.reject,
@@ -1932,7 +1964,7 @@ export class AcpAgent implements Agent {
 				await this.#waitForPromptEventHandlers(promptTurn);
 			},
 			setAcpMode: async modeId => {
-				await this.setSessionMode({ sessionId: record.session.sessionId, modeId });
+				await this.setSessionMode({ sessionId: record.protocolSessionId, modeId });
 			},
 			notifyConfigChanged: async options => {
 				// Once lifetime delivery is ready, model/thinking events already
@@ -1965,10 +1997,12 @@ export class AcpAgent implements Agent {
 				}
 				return;
 			}
-			this.#finishPrompt(record, {
-				stopReason: "end_turn",
-				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
-			});
+			// A builtin such as /compact can change the context with no agent turn.
+			await this.#waitForPromptEventHandlers(promptTurn);
+			if (!this.#ownsSettlement(record, promptTurn)) return;
+			await this.#pushUsageUpdate(record);
+			if (!this.#ownsSettlement(record, promptTurn)) return;
+			this.#finishPrompt(record, { stopReason: "end_turn", ...this.#turnUsage(record, promptTurn) });
 			return;
 		}
 
@@ -2124,7 +2158,7 @@ export class AcpAgent implements Agent {
 		if (record.promptTurn !== promptTurn || promptTurn.settled) return;
 		this.#finishPrompt(record, {
 			stopReason: "cancelled",
-			usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
+			...this.#turnUsage(record, promptTurn),
 		});
 	}
 
@@ -2745,6 +2779,7 @@ export class AcpAgent implements Agent {
 			pendingLifetimeNotifications: undefined,
 			subagentRelay: undefined,
 			asyncTaskRelay: undefined,
+			sentUsage: undefined,
 			goalContinuation: { pendingTurns: 0, previousActivity: undefined, stalled: false },
 			vibeMode: undefined,
 		};
@@ -2947,7 +2982,7 @@ export class AcpAgent implements Agent {
 			}
 			const response: PromptResponse = {
 				stopReason: outcome,
-				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
+				...this.#turnUsage(record, promptTurn),
 			};
 			if (response.stopReason === "end_turn" && this.#continueGoalInPromptTurn(record, promptTurn, response)) {
 				return;
@@ -3107,6 +3142,13 @@ export class AcpAgent implements Agent {
 			await delivery;
 		}
 		if (promptTurn && !this.#canDeliver(record, promptTurn)) return;
+		if (
+			(event.type === "message_end" && event.message.role === "assistant") ||
+			(event.type === "auto_compaction_end" && event.result !== undefined && !event.aborted)
+		) {
+			await this.#pushUsageUpdate(record);
+			if (promptTurn && !this.#canDeliver(record, promptTurn)) return;
+		}
 		if (event.type === "tool_execution_end") {
 			record.toolArgsById.delete(event.toolCallId);
 		}
@@ -4279,6 +4321,7 @@ export class AcpAgent implements Agent {
 			},
 		});
 		this.#publishTitle(record);
+		await this.#pushUsageUpdate(record);
 	}
 
 	/** Send the session's title if this client has not seen it. `null` clears a title it was sent earlier. */
@@ -4308,26 +4351,14 @@ export class AcpAgent implements Agent {
 	}
 
 	async #emitEndOfTurnUpdates(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {
-		const sessionId = record.protocolSessionId;
-
-		const contextUsage = record.session.getContextUsage();
-		if (contextUsage) {
-			const cost = await this.#sessionTreeCost(record);
-			if (!this.#canDeliver(record, promptTurn)) return;
-			await this.#connection.sessionUpdate({
-				sessionId,
-				update: {
-					sessionUpdate: "usage_update",
-					size: contextUsage.contextWindow,
-					used: contextUsage.tokens ?? 0,
-					cost: cost > 0 ? { amount: cost, currency: "USD" } : undefined,
-				},
-			});
-		}
-
+		// Mid-turn readings skip this wait so they reach the client as each
+		// message ends; the turn's last reading counts persisted subagents too.
+		await record.session.hydratePersistedSubagents();
+		if (!this.#canDeliver(record, promptTurn)) return;
+		await this.#pushUsageUpdate(record);
 		if (!this.#canDeliver(record, promptTurn)) return;
 		await this.#connection.sessionUpdate({
-			sessionId,
+			sessionId: record.protocolSessionId,
 			update: {
 				sessionUpdate: "session_info_update",
 				updatedAt: new Date().toISOString(),
@@ -4336,13 +4367,37 @@ export class AcpAgent implements Agent {
 	}
 
 	/**
+	 * Sends the session's context usage and cost, unless they equal the values
+	 * last sent. Called at bootstrap, after each assistant message and each
+	 * compaction, and at the end of a turn, so the client's context gauge follows
+	 * the turn instead of jumping once at its end.
+	 */
+	async #pushUsageUpdate(record: ManagedSessionRecord): Promise<void> {
+		const contextUsage = record.session.getContextUsage();
+		if (!contextUsage) return;
+		const cost = this.#sessionTreeCost(record);
+		const used = contextUsage.tokens ?? 0;
+		const sent = `${contextUsage.contextWindow}:${used}:${cost}`;
+		if (sent === record.sentUsage) return;
+		record.sentUsage = sent;
+		await this.#connection.sessionUpdate({
+			sessionId: record.protocolSessionId,
+			update: {
+				sessionUpdate: "usage_update",
+				size: contextUsage.contextWindow,
+				used,
+				cost: cost > 0 ? { amount: cost, currency: "USD" } : undefined,
+			},
+		});
+	}
+
+	/**
 	 * The session's own spend plus its subagent tree, totalled as the TUI status
 	 * line does. `task` results carry only blocking children's spend, so the tree
 	 * cost adds background children; the task-result sum stays its floor.
+	 * Persisted children count once `session.hydratePersistedSubagents()` settles.
 	 */
-	async #sessionTreeCost(record: ManagedSessionRecord): Promise<number> {
-		// Persisted subagents first, so background spend from before a restart counts after `session/load`.
-		await record.session.hydratePersistedSubagents();
+	#sessionTreeCost(record: ManagedSessionRecord): number {
 		const usage = record.session.sessionManager.getUsageStatistics();
 		const treeCost = record.session.getSubagentTreeSpend().cost;
 		return Math.max(0, usage.cost - usage.subagentCost) + Math.max(treeCost, usage.subagentCost);
@@ -4363,6 +4418,58 @@ export class AcpAgent implements Agent {
 			subagentCost: usage.subagentCost,
 			aiuNano: usage.aiuNano,
 			aiuUnknownCalls: usage.aiuUnknownCalls,
+		};
+	}
+
+	/**
+	 * The `usage` and `_meta.quota` of the turn `promptTurn` opened, from the
+	 * session's running totals against the baselines it took. `quota` follows
+	 * claude-agent-acp: `token_count` mirrors `usage`, and `model_usage` splits
+	 * the spend by `<provider>/<model>`, subagent results under the model they
+	 * resolved to. Spend with no model (a subagent result that never resolved
+	 * one) counts in `token_count` only, so the rows can sum to less.
+	 */
+	#turnUsage(
+		record: ManagedSessionRecord,
+		promptTurn: PromptTurnState | undefined,
+	): { usage: Usage | undefined; _meta: { quota: AcpQuota } } {
+		const manager = record.session.sessionManager;
+		const current = manager.getUsageStatistics();
+		const modelUsage = manager.getModelUsageStatistics();
+		const previous = promptTurn?.usageBaseline ?? current;
+		const previousModelUsage = promptTurn?.modelUsageBaseline ?? modelUsage;
+		const rows: Array<{ model: string; tokens: ModelTokenStatistics }> = [];
+		let reasoning = 0;
+		for (const [model, tokens] of modelUsage) {
+			const before = previousModelUsage.get(model);
+			const delta: ModelTokenStatistics = {
+				input: Math.max(0, tokens.input - (before?.input ?? 0)),
+				output: Math.max(0, tokens.output - (before?.output ?? 0)),
+				reasoning: Math.max(0, tokens.reasoning - (before?.reasoning ?? 0)),
+				cacheRead: Math.max(0, tokens.cacheRead - (before?.cacheRead ?? 0)),
+				cacheWrite: Math.max(0, tokens.cacheWrite - (before?.cacheWrite ?? 0)),
+				totalTokens: Math.max(0, tokens.totalTokens - (before?.totalTokens ?? 0)),
+			};
+			if (delta.totalTokens === 0 && delta.input === 0 && delta.output === 0) continue;
+			reasoning += delta.reasoning;
+			rows.push({ model, tokens: delta });
+		}
+		rows.sort((a, b) => b.tokens.totalTokens - a.tokens.totalTokens || a.model.localeCompare(b.model));
+		return {
+			usage: this.#buildTurnUsage(previous, current),
+			_meta: {
+				quota: {
+					token_count: quotaTokenCount({
+						input: Math.max(0, current.input - previous.input),
+						output: Math.max(0, current.output - previous.output),
+						reasoning,
+						cacheRead: Math.max(0, current.cacheRead - previous.cacheRead),
+						cacheWrite: Math.max(0, current.cacheWrite - previous.cacheWrite),
+						totalTokens: Math.max(0, current.totalTokens - previous.totalTokens),
+					}),
+					model_usage: rows.map(row => ({ model: row.model, token_count: quotaTokenCount(row.tokens) })),
+				},
+			},
 		};
 	}
 
