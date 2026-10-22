@@ -641,3 +641,13 @@ export interface AssistantCacheStatistics {
 	cacheRead: number;
 	cacheWrite: number;
 }
+
+/** Token counters one model spent, summed per `<provider>/<model>` by the session manager. */
+export interface ModelTokenStatistics {
+	input: number;
+	output: number;
+	reasoning: number;
+	cacheRead: number;
+	cacheWrite: number;
+	totalTokens: number;
+}
