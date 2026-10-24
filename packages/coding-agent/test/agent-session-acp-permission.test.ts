@@ -590,6 +590,40 @@ it("always-ask ACP bash: grants satisfy the inner prompt, patterns decide, persi
 	expect(editTool.executeCalls).toBe(0);
 });
 
+it("ACP bash prompts that are never remembered offer only once options and default to no", async () => {
+	const settingsOverrides = {
+		"tools.approvalMode": "always-ask",
+		"tools.approval": { bash: "prompt" },
+		"bash.patterns": [{ match: "echo ask*", approval: "prompt" }],
+	};
+	const settings = Settings.isolated(settingsOverrides);
+	const requests: Array<{ toolCall: ClientBridgePermissionToolCall; kinds: string[] }> = [];
+	const bridge: ClientBridge = {
+		capabilities: { requestPermission: true },
+		async requestPermission(toolCall, options) {
+			requests.push({ toolCall, kinds: options.map(option => option.kind) });
+			return selected("allow_once");
+		},
+	};
+	const bashTool = makeFakeTool("bash");
+	bashTool.approval = new BashTool({ ...makeToolSession(bridge), settings }).approval;
+	await gate([wrapWithoutUi(bashTool)], bridge, settingsOverrides);
+	const ctx = { settings } as never;
+	for (const command of ["echo plain", "rm -rf /", "echo ask-me"]) await run("bash", { command }, { ctx });
+
+	// An ordinary prompt can be remembered and is not flagged.
+	expect(requests[0].kinds).toEqual(["allow_once", "allow_always", "reject_once", "reject_always"]);
+	expect(requests[0].toolCall.presentation).toBeUndefined();
+	// Critical and pattern-forced prompts ask on every call, so "always" would act as once.
+	expect(requests[1].kinds).toEqual(["allow_once", "reject_once"]);
+	expect(requests[1].toolCall.presentation).toEqual({ defaultToNo: true, reason: "Critical pattern detected" });
+	expect(requests[2].kinds).toEqual(["allow_once", "reject_once"]);
+	expect(requests[2].toolCall.presentation).toEqual({
+		defaultToNo: true,
+		reason: "Prompt required by bash pattern: echo ask*",
+	});
+});
+
 // Destructive operations: request shape and delete-over-move precedence
 
 const del = (path: string) => ({ title: `Delete ${path}`, locations: [{ path }] });
@@ -867,6 +901,12 @@ it("keeps the dialog open when an agent-authored steer queues mid-dialog", async
 	await userSteer("wait — the user changed their mind")();
 	await promptDone;
 	expect(deleteTool.executeCalls).toBe(0);
+	// The superseded call says it was cancelled, so an ACP client shows it
+	// stopped rather than failed.
+	const supersededResult = session!.agent.state.messages.find(
+		message => message.role === "toolResult" && message.toolCallId === "call-delete-1",
+	);
+	expect(supersededResult).toMatchObject({ isError: true, details: { nonExecution: "cancelled" } });
 	expect(messageIndex("user", "the user changed their mind")).toBeGreaterThanOrEqual(0);
 });
 

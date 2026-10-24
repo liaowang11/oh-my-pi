@@ -80,6 +80,13 @@ const GITHUB_OPS: Record<GithubInput["op"], { readonly: boolean; run: GithubOpHa
 	},
 };
 
+/** GitHub operations that only read; the rest change local or remote state. */
+export const GITHUB_READONLY_OPS: ReadonlySet<string> = new Set(
+	Object.entries(GITHUB_OPS)
+		.filter(([, op]) => op.readonly)
+		.map(([name]) => name),
+);
+
 interface GitHubContentsEntry {
 	name?: string;
 	path?: string;
