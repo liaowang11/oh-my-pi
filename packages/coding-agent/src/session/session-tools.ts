@@ -80,12 +80,13 @@ import { resolveEditMode } from "../utils/edit-mode";
 import {
 	extractPermissionLocations,
 	getPermissionIntent,
+	ONCE_PERMISSION_OPTIONS,
 	PERMISSION_OPTIONS,
 	PERMISSION_OPTIONS_BY_ID,
 	PERMISSION_REQUIRED_TOOLS,
 	withNonExecution,
 } from "./acp-permission-gate";
-import type { ClientBridge, ClientBridgePermissionOutcome } from "./client-bridge";
+import type { ClientBridge, ClientBridgePermissionOutcome, ClientBridgePermissionPresentation } from "./client-bridge";
 import { recordToolApprovalRequested, recordToolApprovalResolved } from "./tool-approval-records";
 import { matchModelPattern } from "../utils/model-patterns";
 import { resolveToolWireName } from "../utils/tool-wire-name";
@@ -1484,13 +1485,21 @@ export class SessionTools {
 					if (acpResolved.policy === "deny") {
 						throw withNonExecution(denyError(acpResolved, target.name), "permission-rule");
 					}
+					let presentation: ClientBridgePermissionPresentation | undefined;
 					if (target.name === "bash") {
 						if (acpResolved.policy === "allow") {
 							return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
 						}
 						// A prompt forced by a critical command or an explicit pattern
-						// remains per-call, even after the client selects Always allow.
+						// remains per-call: the client gets only the once options, and
+						// is asked not to default to approving.
 						cacheable = !acpResolved.override;
+						if (acpResolved.override) {
+							presentation = {
+								defaultToNo: true,
+								...(acpResolved.reason ? { reason: acpResolved.reason } : {}),
+							};
+						}
 					}
 					const permissionIntent = getPermissionIntent(target.name, args);
 					if (!permissionIntent) {
@@ -1668,8 +1677,9 @@ export class SessionTools {
 											this.#host.sessionManager.getCwd(),
 											permissionIntent.paths,
 										),
+										...(presentation ? { presentation } : {}),
 									},
-									PERMISSION_OPTIONS,
+									cacheable ? PERMISSION_OPTIONS : ONCE_PERMISSION_OPTIONS,
 									signal,
 									// The bridge cancels its pending wire dialog when the
 									// steer wins; the gate's own race above classifies the
@@ -1691,7 +1701,10 @@ export class SessionTools {
 							this.#host.steeringArrivalRelease(arrivalParkSeq);
 						}
 						if (raced.kind === "steered") {
-							throw new ToolAbortError("Permission request superseded by user steering");
+							throw withNonExecution(
+								new ToolAbortError("Permission request superseded by user steering"),
+								"cancelled",
+							);
 						}
 						if (raced.kind === "aborted" || signal?.aborted) {
 							throw withNonExecution(new ToolAbortError("Permission request cancelled"), "cancelled");

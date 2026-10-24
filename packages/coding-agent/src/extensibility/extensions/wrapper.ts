@@ -605,7 +605,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			const { answer, by } = outcome;
 			if (answer === "deny") {
 				cancelPreflight();
-				throw new Error(`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}`);
+				// The agent loop keeps `nonExecution` as the failed result's
+				// `details.nonExecution`: the call was refused, it never ran.
+				throw Object.assign(
+					new Error(`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}`),
+					{ nonExecution: by === "extension" ? "permission-rule" : "user-rejected" },
+				);
 			}
 			if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
 			if (typeof answer === "object" && approvalGrants) {

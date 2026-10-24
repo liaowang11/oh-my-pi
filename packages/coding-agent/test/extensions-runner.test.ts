@@ -1791,7 +1791,12 @@ describe("ExtensionRunner", () => {
 			// Dispatched from an eval: readers close this request once the eval call's result lands.
 			await expect(
 				wrapper.execute("call-denied", {}, undefined, undefined, context({ parentToolCallId: "eval-call" })),
-			).rejects.toThrow("Tool call denied by user: dangerous_tool");
+			).rejects.toMatchObject({
+				message: "Tool call denied by user: dangerous_tool",
+				// The agent loop keeps the tag as the result's `details.nonExecution`,
+				// so an ACP client shows the call as rejected, not failed.
+				nonExecution: "user-rejected",
+			});
 
 			const approvedRequest = expect.objectContaining({
 				customType: "tool_approval_requested",
