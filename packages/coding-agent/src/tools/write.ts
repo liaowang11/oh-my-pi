@@ -730,6 +730,8 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			const batchRequest = getLspBatchRequest(context?.toolCall);
 
 			const existing = await fs.stat(absolutePath).catch(() => undefined);
+			// Lets ACP show a created file as a new-file diff; an overwrite's old text is not read.
+			const created = existing ? undefined : true;
 			if (target && existing?.isDirectory()) {
 				throw new ToolError(`${target.url.protocol}// URL must resolve to a file: ${path}`);
 			}
@@ -794,6 +796,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 					content: [{ type: "text", text: lines.filter(Boolean).join("\n") }],
 					details: {
 						resolvedPath: absolutePath,
+						created,
 						madeExecutable: madeExecutable || undefined,
 						...(diagnostics && {
 							diagnostics,
