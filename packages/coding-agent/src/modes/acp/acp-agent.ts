@@ -167,7 +167,7 @@ import { enterVibeMode, exitVibeMode, type VibeModeHandle, vibeParentSessionOf }
 import { VibeSessionRegistry } from "../../vibe/runtime";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import { createAcpClientBridge } from "./acp-client-bridge";
-import { RATE_LIMIT_META_KEY, rateLimitInfos } from "./acp-rate-limit";
+import { RATE_LIMIT_META_KEY, rateLimitInfos, usageLimitFailureText } from "./acp-rate-limit";
 import {
 	extractAssistantMessageText,
 	mapAgentSessionEventToAcpSessionUpdates,
@@ -259,6 +259,8 @@ const ACP_DEFAULT_MODE_ID = "default";
 const ACP_PLAN_MODE_ID = "plan";
 const ACP_VIBE_MODE_ID = "vibe";
 const DEFAULT_PLAN_FILE_URL = "local://PLAN.md";
+/** How long a failed usage-limited prompt waits for its rate-limit push before failing. */
+const RATE_LIMIT_PUSH_WAIT_MS = 2_000;
 // Descriptions of an ask form's free-text "Other" field, as claude-agent-acp words them.
 const OTHER_MULTI_DESCRIPTION = "Type your own answer to add to your selection above (optional).";
 const OTHER_SINGLE_DESCRIPTION = "Type your own answer, or add a note to the option you chose above (optional).";
@@ -632,6 +634,8 @@ type ManagedSessionRecord = {
 	sentUsage: string | undefined;
 	// Each rate-limit window (by `rateLimitType`) last sent, so an unchanged one is not repeated.
 	sentRateLimits: Map<string, string>;
+	// The rate-limit push the last turn end started; a failed turn waits on it.
+	rateLimitPush: Promise<void> | undefined;
 	// Config warnings already sent as notices, so each reaches the client once.
 	sentConfigWarnings: Set<string>;
 	// Reports this session's context compactions (auto and manual /compact).
@@ -2930,6 +2934,7 @@ export class AcpAgent implements Agent {
 			sentGoal: undefined,
 			sentUsage: undefined,
 			sentRateLimits: new Map(),
+			rateLimitPush: undefined,
 			sentConfigWarnings: new Set(),
 			compaction: new AcpCompactionLifecycle(
 				update => this.#connection.sessionUpdate({ sessionId: session.sessionId, update }),
@@ -3138,7 +3143,12 @@ export class AcpAgent implements Agent {
 			record.liveMessageProgress = undefined;
 			const outcome = this.#resolvePromptOutcome(event, promptTurn.cancelRequested);
 			if (outcome instanceof RequestError) {
-				this.#finishPrompt(record, undefined, outcome);
+				const failure = await this.#usageLimitTurnFailure(record, event, outcome).catch((error: unknown) => {
+					// Settling matters more than rewording: a throw here would leave the prompt pending.
+					logger.warn("Failed to classify ACP turn failure", { sessionId: record.session.sessionId, error });
+					return outcome;
+				});
+				this.#finishPrompt(record, undefined, failure);
 				return;
 			}
 			const response: PromptResponse = {
@@ -3768,6 +3778,28 @@ export class AcpAgent implements Agent {
 			default:
 				return "end_turn";
 		}
+	}
+
+	/**
+	 * Fork: a failed turn that hit a usage limit is worded in the Claude SDK's
+	 * usage-limit words (with the report's reset in the Claude CLI's format)
+	 * after the rejected limit window is pushed, so a client reading
+	 * claude-agent-acp's usage-limit failures reads omp's. Any other provider
+	 * failure keeps upstream's error ({@link #resolvePromptOutcome}).
+	 */
+	async #usageLimitTurnFailure(
+		record: ManagedSessionRecord,
+		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
+		failure: RequestError,
+	): Promise<RequestError> {
+		const last = event.messages.findLast(message => message.role === "assistant");
+		if (last?.stopReason !== "error") return failure;
+		const limit = await record.session.usageLimitFailure(last);
+		if (!limit) return failure;
+		// The turn end's push, not a second one: a second would skip the window
+		// the first already claimed and return before its notification is sent.
+		await Promise.race([record.rateLimitPush, Bun.sleep(RATE_LIMIT_PUSH_WAIT_MS)]);
+		return RequestError.internalError(failure.data, usageLimitFailureText(last.provider, limit.resetAtMs));
 	}
 
 	async #emitCommandOutput(record: ManagedSessionRecord, text: string): Promise<void> {
@@ -4876,7 +4908,8 @@ export class AcpAgent implements Agent {
 		await this.#pushUsageUpdate(record);
 		await this.#pushSessionInfoUpdate(record);
 		// Not awaited: a usage cache miss is a network call, which must not delay the prompt response.
-		void this.#pushRateLimitUpdates(record);
+		// A usage-limited turn waits on it, bounded, before failing (`#usageLimitTurnFailure`).
+		record.rateLimitPush = this.#pushRateLimitUpdates(record);
 	}
 
 	/**
