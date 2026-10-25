@@ -23,6 +23,7 @@ import * as aiStream from "@oh-my-pi/pi-ai/stream";
 import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
 import { kCursorExecResolved, kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -383,6 +384,58 @@ describe("AgentSession retry delay cap", () => {
 		}
 		return { storage, registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")) };
 	}
+	it("reports a turn that failed on a usage limit with the usage report's reset, and other failures as no limit", async () => {
+		// Contract: ACP fails such a prompt in usage-limit words with this reset,
+		// reading the session's settled last assistant message once idle.
+		const exhaustedModel = getBundledModel("opencode-go", "deepseek-v4-flash");
+		if (!exhaustedModel) throw new Error("Expected bundled OpenCode Go test model to exist");
+		const before = Date.now();
+		const { storage, registry } = await opencodeUsage(() => ({ weekly: { limited: true, resetInMs: 7_200_000 } }));
+		const after = Date.now();
+		try {
+			const mock = createMockModel({
+				responses: [
+					{ throw: "429 Weekly usage limit reached. type=GoUsageLimitError" },
+					{ throw: "400 invalid request: messages must not be empty" },
+				],
+			});
+			const agent = new Agent({
+				getApiKey: model => registry.resolver(model, agent.sessionId),
+				initialState: { model: exhaustedModel, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: (requestedModel, context, options) => mock.stream(requestedModel, context, options),
+			});
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": 100,
+				"retry.modelFallback": false,
+			});
+			settings.setModelRole("default", `${exhaustedModel.provider}/${exhaustedModel.id}`);
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings,
+				modelRegistry: registry,
+			});
+			mockSchedulerWaitWithClock();
+
+			await session.prompt("Trigger a usage limit that fails fast");
+			await session.waitForIdle();
+			const limited = session.getLastAssistantMessage();
+			expect(limited?.stopReason).toBe("error");
+			const reset = (await session.usageLimitFailure(limited!))?.resetAtMs;
+			expect(reset).toBeGreaterThanOrEqual(before + 7_200_000);
+			expect(reset).toBeLessThanOrEqual(after + 7_200_000);
+
+			await session.prompt("Trigger an ordinary provider failure");
+			await session.waitForIdle();
+			const failed = session.getLastAssistantMessage();
+			expect(failed?.stopReason).toBe("error");
+			expect(await session.usageLimitFailure(failed!)).toBeUndefined();
+		} finally {
+			storage.close();
+		}
+	});
 
 	interface ReportCase {
 		model?: string | (() => Model);
