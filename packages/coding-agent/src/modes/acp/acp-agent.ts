@@ -592,7 +592,13 @@ function jsonRpcError(error: unknown): { code: number; message: string; data?: u
 }
 
 type ManagedSessionRecord = {
-	/** Stable ACP handle, independent of the underlying durable session. */
+	/**
+	 * The id the client knows this session by, fixed for the record's life.
+	 * `session.sessionId` can change under it: `/fresh`, an extension's
+	 * `ctx.newSession`/`ctx.switchSession`, or a move to a sibling file when
+	 * another process holds or replaced the session file. Every update and
+	 * lookup uses this id, so the client's buffer keeps receiving them.
+	 */
 	readonly protocolSessionId: string;
 	session: AgentSession;
 	setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined;
@@ -1521,6 +1527,8 @@ export class AcpAgent implements Agent {
 	#sessions = new Map<string, ManagedSessionRecord>();
 	/** Tail of the queued operations per lock key ({@link AcpAgent.#serialize}). */
 	#operations = new Map<string, Promise<void>>();
+	/** The record of each session, from creation on (before `#sessions` lists it). */
+	#recordsBySession = new WeakMap<AgentSession, ManagedSessionRecord>();
 	// Each session's active-branch assistant entries, as of the leaf they were
 	// indexed at, so one replay indexes them once (see `#replayedMessageId`).
 	readonly #replayEntryIndexes = new WeakMap<SessionManager, { leafId: string | null; index: AssistantEntryIndex }>();
@@ -1994,7 +2002,7 @@ export class AcpAgent implements Agent {
 					// (mirrors cancel() and the implicit-cancel guard above).
 					cleanup.catch(async (error: unknown) => {
 						logger.warn("ACP cancel cleanup timed out; closing session", {
-							sessionId: record.protocolSessionId,
+							acpSessionId: record.protocolSessionId,
 							error,
 						});
 						await this.#closeManagedSession(record.protocolSessionId, record);
@@ -2359,7 +2367,7 @@ export class AcpAgent implements Agent {
 				await cleanup;
 			} catch (error: unknown) {
 				logger.warn("ACP cancel cleanup timed out; closing session", {
-					sessionId: record.protocolSessionId,
+					acpSessionId: record.protocolSessionId,
 					error,
 				});
 				await this.#closeManagedSession(record.protocolSessionId, record);
@@ -2404,7 +2412,7 @@ export class AcpAgent implements Agent {
 			try {
 				if (await relay.cancelChild(childSessionId)) return;
 			} catch (error) {
-				logger.warn("ACP subagent cancel failed", { sessionId: childSessionId, error });
+				logger.warn("ACP subagent cancel failed", { acpSessionId: childSessionId, error });
 				return;
 			}
 		}
@@ -2739,7 +2747,7 @@ export class AcpAgent implements Agent {
 	async #loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
 		const existing = this.#sessions.get(sessionId);
 		if (existing && !existing.closedError) {
-			this.#assertMatchingCwd(existing.session, cwd);
+			this.#assertMatchingCwd(existing, cwd);
 			await this.#configureMcpServers(existing, mcpServers);
 			return existing;
 		}
@@ -2747,7 +2755,7 @@ export class AcpAgent implements Agent {
 		return await this.#withStoredSession(sessionId, cwd, async stored => {
 			const loaded = this.#sessions.get(sessionId);
 			if (loaded && !loaded.closedError) {
-				this.#assertMatchingCwd(loaded.session, cwd);
+				this.#assertMatchingCwd(loaded, cwd);
 				await this.#configureMcpServers(loaded, mcpServers);
 				return loaded;
 			}
@@ -3050,7 +3058,7 @@ export class AcpAgent implements Agent {
 		session.setMcpServerInstructionsSource(() => record.mcpManager?.getServerInstructions());
 		if (eventBus && clientSupportsSubagents(this.#clientCapabilities)) {
 			record.subagentRelay = new AcpSubagentRelay({
-				sessionId: session.sessionId,
+				sessionId: protocolSessionId,
 				eventBus,
 				// A child's tool call that started a background job is stamped too.
 				send: notification => this.#connection.sessionUpdate(this.#stampBackgroundedToolCall(record, notification)),
@@ -3075,7 +3083,7 @@ export class AcpAgent implements Agent {
 		const asyncJobManager = session.asyncJobManager;
 		if (asyncJobManager instanceof AsyncJobManager && clientSupportsAsyncTasks(this.#clientCapabilities)) {
 			record.asyncTaskRelay = new AcpAsyncTaskRelay({
-				sessionId: session.sessionId,
+				sessionId: protocolSessionId,
 				manager: asyncJobManager,
 				ownerId: session.getAgentId(),
 				// A job a subagent started goes to the subagent's child session.
@@ -3131,7 +3139,7 @@ export class AcpAgent implements Agent {
 		setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined = undefined,
 		protocolSessionId = session.sessionId,
 	): ManagedSessionRecord {
-		return {
+		const record: ManagedSessionRecord = {
 			protocolSessionId,
 			session,
 			setToolUIContext,
@@ -3164,7 +3172,7 @@ export class AcpAgent implements Agent {
 			rateLimitPush: undefined,
 			sentConfigWarnings: new Set(),
 			compaction: new AcpCompactionLifecycle(
-				update => this.#connection.sessionUpdate({ sessionId: session.sessionId, update }),
+				update => this.#connection.sessionUpdate({ sessionId: protocolSessionId, update }),
 				this.#compactionReportOptions(),
 			),
 			goalContinuation: { pendingTurns: 0, previousActivity: undefined, stalled: false },
@@ -3174,6 +3182,13 @@ export class AcpAgent implements Agent {
 			runState: "idle",
 			pendingPermissions: 0,
 		};
+		this.#recordsBySession.set(session, record);
+		return record;
+	}
+
+	/** The id the client knows `session` by (see {@link ManagedSessionRecord.protocolSessionId}). */
+	#protocolSessionIdOf(session: AgentSession): string {
+		return this.#recordsBySession.get(session)?.protocolSessionId ?? session.sessionId;
 	}
 
 	#handleLifetimeEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
@@ -3283,12 +3298,12 @@ export class AcpAgent implements Agent {
 		return record;
 	}
 
-	#assertMatchingCwd(session: AgentSession, cwd: string): void {
-		const actual = session.sessionManager.getCwd();
+	#assertMatchingCwd(record: ManagedSessionRecord, cwd: string): void {
+		const actual = record.session.sessionManager.getCwd();
 		// A symlink spelling of the loaded cwd is the same directory (#23311).
 		if (normalizePathForComparison(actual) === normalizePathForComparison(cwd)) return;
 		throw new Error(
-			`ACP session ${session.sessionId} is already loaded for ${path.resolve(actual)}, not ${path.resolve(cwd)}`,
+			`ACP session ${record.protocolSessionId} is already loaded for ${path.resolve(actual)}, not ${path.resolve(cwd)}`,
 		);
 	}
 
@@ -3366,7 +3381,7 @@ export class AcpAgent implements Agent {
 			try {
 				await this.#finishGoalModeAfterTurn(record);
 			} catch (error) {
-				logger.warn("Failed to finish ACP goal mode after turn", { sessionId: record.session.sessionId, error });
+				logger.warn("Failed to finish ACP goal mode after turn", { acpSessionId: record.protocolSessionId, error });
 			}
 			if (promptTurn.cancelRequested) return;
 			await this.#waitForPromptEventHandlers(promptTurn, promptTurn.settlementHandler);
@@ -3380,7 +3395,7 @@ export class AcpAgent implements Agent {
 			if (outcome instanceof RequestError) {
 				const failure = await this.#usageLimitTurnFailure(record, event, outcome).catch((error: unknown) => {
 					// Settling matters more than rewording: a throw here would leave the prompt pending.
-					logger.warn("Failed to classify ACP turn failure", { sessionId: record.session.sessionId, error });
+					logger.warn("Failed to classify ACP turn failure", { acpSessionId: record.protocolSessionId, error });
 					return outcome;
 				});
 				if (!this.#ownsSettlement(record, promptTurn)) return;
@@ -3440,7 +3455,7 @@ export class AcpAgent implements Agent {
 				},
 				(error: unknown) => {
 					if (!(error instanceof AgentBusyError)) {
-						logger.warn("ACP goal continuation failed", { sessionId: session.sessionId, error });
+						logger.warn("ACP goal continuation failed", { providerSessionId: session.sessionId, error });
 					}
 					settle();
 				},
@@ -3493,7 +3508,7 @@ export class AcpAgent implements Agent {
 				record.liveMessageProgress = undefined;
 			}
 		} catch (error) {
-			logger.warn("ACP autonomous event handler failed", { sessionId: record.session.sessionId, error });
+			logger.warn("ACP autonomous event handler failed", { acpSessionId: record.protocolSessionId, error });
 		}
 		// A prompt waiting behind this run keeps foreground work going; its own
 		// settlement sends the idle.
@@ -3519,7 +3534,7 @@ export class AcpAgent implements Agent {
 		record.runState = state;
 		const update: SessionUpdate = { sessionUpdate: "state_update", state, ...(state === "idle" ? idle : {}) };
 		void this.#sendQuietly(
-			this.#connection.sessionUpdate({ sessionId: record.session.sessionId, update }),
+			this.#connection.sessionUpdate({ sessionId: record.protocolSessionId, update }),
 			"state update",
 		);
 	}
@@ -3678,7 +3693,7 @@ export class AcpAgent implements Agent {
 		record.planProposal = undefined;
 		record.approvedPlan = undefined;
 		if (!approved || isError) return;
-		const { sessionId } = record.session;
+		const sessionId = record.protocolSessionId;
 		if (planFilePath) {
 			await this.#connection.sessionUpdate({
 				sessionId,
@@ -3770,7 +3785,7 @@ export class AcpAgent implements Agent {
 		for (const notice of notices) {
 			if (promptTurn && !this.#canDeliver(record, promptTurn)) return;
 			const delivery = this.#connection.sessionUpdate({
-				sessionId: record.session.sessionId,
+				sessionId: record.protocolSessionId,
 				update: noticeOrTranscriptUpdate(notice, supportsNotices),
 			});
 			onDelivery?.(delivery);
@@ -4756,7 +4771,7 @@ export class AcpAgent implements Agent {
 		}
 		try {
 			await this.#connection.sessionUpdate({
-				sessionId: record.protocolSessionId,
+				sessionId: this.#protocolSessionIdOf(session),
 				update: this.#buildCurrentModeUpdate(session),
 			});
 			await this.#pushConfigOptionUpdate(record);
@@ -5115,7 +5130,7 @@ export class AcpAgent implements Agent {
 			await this.#pushConfigOptionUpdate(record);
 		} catch (error) {
 			logger.warn("Failed to publish ACP model options after background discovery", {
-				sessionId,
+				acpSessionId: sessionId,
 				error: String(error),
 			});
 		}
@@ -5235,7 +5250,7 @@ export class AcpAgent implements Agent {
 	 */
 	async #pushRateLimitUpdates(record: ManagedSessionRecord): Promise<void> {
 		const { session } = record;
-		const sessionId = session.sessionId;
+		const sessionId = record.protocolSessionId;
 		try {
 			const model = session.model;
 			if (!model) return;
@@ -5265,7 +5280,7 @@ export class AcpAgent implements Agent {
 				});
 			}
 		} catch (error) {
-			logger.debug("Failed to push ACP rate limits", { sessionId, error: String(error) });
+			logger.debug("Failed to push ACP rate limits", { acpSessionId: sessionId, error: String(error) });
 		}
 	}
 
@@ -5289,7 +5304,7 @@ export class AcpAgent implements Agent {
 		if (sent === record.sentGoal) return;
 		record.sentGoal = sent;
 		await this.#connection.sessionUpdate({
-			sessionId: record.session.sessionId,
+			sessionId: record.protocolSessionId,
 			update: { sessionUpdate: "session_info_update", _meta: withAirMeta(undefined, AIR_GOAL_KEY, snapshot) },
 		});
 	}
