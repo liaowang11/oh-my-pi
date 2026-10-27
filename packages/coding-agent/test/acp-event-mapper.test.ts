@@ -138,6 +138,7 @@ class ReplayTestSession {
 	isAdvisorEnabled = () => false;
 	getAdvisorStats = () => ({ configured: false, active: false });
 	getVibeModeState = () => undefined;
+	enableIdleMaintenance = () => {};
 	getPlanModeState = () => undefined;
 	setClientBridge = () => {};
 	setMcpServerInstructionsSource = () => {};
