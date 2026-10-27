@@ -126,6 +126,7 @@ class LazyFakeSession {
 	isAdvisorEnabled = () => false;
 	getAdvisorStats = () => ({ configured: false, active: false });
 	getVibeModeState = () => undefined;
+	enableIdleMaintenance = () => {};
 	getPlanModeState = () => undefined;
 	getActiveToolNames = (): string[] => [];
 	getAllToolNames = (): string[] => [];
