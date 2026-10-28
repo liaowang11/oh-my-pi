@@ -130,6 +130,7 @@ function createRuntime() {
 		model: undefined as FakeModel | undefined,
 		settings,
 		compact: async (_args?: string) => {},
+		subscribe: () => () => {},
 		getAvailableModels: (): FakeModel[] => [],
 		scopedModels: [],
 		modelRegistry: {
