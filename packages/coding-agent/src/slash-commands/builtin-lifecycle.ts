@@ -2,11 +2,7 @@ import { clearSubmittedText, refuseImages, restoreDetachedDraft, runWithDetached
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import {
-	CompactionCancelledError,
-	type CompactionResult,
-	ManualCompactionNoOpError,
-} from "@oh-my-pi/pi-agent-core/compaction";
+import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger, setProjectDir } from "@oh-my-pi/pi-utils";
 import { type CwdRescopeOptions, rescopeSessionToCwd } from "../session/cwd-rescope";
@@ -82,11 +78,20 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 	if ("error" in parsed) return usage(parsed.error, runtime);
 	let failed = false;
 	const run = async (): Promise<void> => {
-		const reporter = runtime.reportCompaction;
 		const before = runtime.session.getContextUsage?.()?.tokens;
 		const { mode, instructions } = parsed;
-		await reporter?.start();
-		let result: CompactionResult;
+		// Once the session emits its compaction lifecycle, the host reports
+		// start, outcome, and errors from those events (ACP renders them as a
+		// compaction card), so a second plain-text notice would duplicate them.
+		// RPC renders no such card and keeps the text.
+		let lifecycleStarted = false;
+		const unsubscribe =
+			runtime.host !== "rpc"
+				? runtime.session.subscribe(event => {
+						if (event.type === "manual_compaction_start") lifecycleStarted = true;
+					})
+				: undefined;
+		let result;
 		try {
 			result = await runtime.session.compact(
 				instructions,
@@ -95,42 +100,31 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 		} catch (err) {
 			// Don't append an out-of-turn notice after the host already reported its interrupt.
 			if (err instanceof CompactionCancelledError && (isInterruptReason(err.cause) || runtime.signal?.aborted)) {
-				await reporter?.finish({ status: "cancelled" });
 				return;
 			}
 			if (err instanceof ManualCompactionNoOpError) {
-				await reporter?.finish({ status: "cancelled" });
-				await runtime.output(err.message);
+				if (!lifecycleStarted) await runtime.output(err.message);
 				return;
 			}
 			const label = compactionLabel(mode, "pending");
 			failed = true;
 			if (err instanceof CompactionCancelledError) {
-				await reporter?.finish({ status: "cancelled" });
-				await runtime.output(
-					err.message === "Compaction cancelled" ? `${label} cancelled` : `${label} cancelled: ${err.message}`,
-				);
+				if (!lifecycleStarted) {
+					await runtime.output(
+						err.message === "Compaction cancelled" ? `${label} cancelled` : `${label} cancelled: ${err.message}`,
+					);
+				}
 				return;
 			}
 			const message = errorMessage(err);
 			logger.error("Compaction failed", { error: message });
-			if (reporter) {
-				await reporter.finish({ status: "failed", error: message });
-				return;
-			}
-			await runtime.output(`${label} failed: ${message}`);
+			if (!lifecycleStarted) await runtime.output(`${label} failed: ${message}`);
 			return;
+		} finally {
+			unsubscribe?.();
 		}
+		if (lifecycleStarted) return;
 		const after = runtime.session.getContextUsage?.()?.tokens;
-		if (reporter) {
-			await reporter.finish({
-				status: "completed",
-				summary: result.summary,
-				tokensBefore: result.tokensBefore,
-				tokensAfter: after ?? undefined,
-			});
-			return;
-		}
 		const label = compactionLabel(completedCompactionMethod(result, mode), "done");
 		await runtime.output(
 			before == null || after == null

@@ -13,7 +13,7 @@ import { assistantMessage, userMessage } from "../helpers/agent-session-8";
 const acp = () => {
 	const compact = vi.fn(async (_instructions?: string, _options?: CompactOptions) => {});
 	const backgroundTasks: Promise<void>[] = [];
-	const h = acpSlash({ compact, getContextUsage: () => undefined });
+	const h = acpSlash({ compact, getContextUsage: () => undefined, subscribe: () => () => {} });
 	return { compact, backgroundTasks, ...h };
 };
 
