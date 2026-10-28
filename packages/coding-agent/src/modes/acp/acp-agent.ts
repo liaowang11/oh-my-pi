@@ -2192,28 +2192,6 @@ export class AcpAgent implements Agent {
 			setAcpMode: async modeId => {
 				await this.setSessionMode({ sessionId: record.protocolSessionId, modeId });
 			},
-			reportCompaction: {
-				start: () =>
-					this.#trackCommandDelivery(promptTurn, () =>
-						this.#sendQuietly(record.compaction.start("manual"), "compaction start"),
-					),
-				finish: outcome =>
-					this.#trackCommandDelivery(promptTurn, () =>
-						this.#sendQuietly(
-							record.compaction.finish(
-								outcome.status === "completed"
-									? {
-											status: "completed",
-											summary: outcome.summary,
-											preTokens: outcome.tokensBefore,
-											postTokens: outcome.tokensAfter,
-										}
-									: outcome,
-							),
-							"compaction outcome",
-						),
-					),
-			},
 			notifyConfigChanged: async options => {
 				// Once lifetime delivery is ready, model/thinking events already
 				// push the config update. Keep the pre-bootstrap explicit path.
@@ -3634,10 +3612,12 @@ export class AcpAgent implements Agent {
 		}
 		if (promptTurn && !this.#canDeliver(record, promptTurn)) return;
 		if (
-			(event.type === "auto_compaction_start" || event.type === "auto_compaction_end") &&
-			COMPACTION_ACTIONS.has(event.action)
+			event.type === "manual_compaction_start" ||
+			event.type === "manual_compaction_end" ||
+			((event.type === "auto_compaction_start" || event.type === "auto_compaction_end") &&
+				COMPACTION_ACTIONS.has(event.action))
 		) {
-			const delivery = this.#reportAutoCompaction(record, event);
+			const delivery = this.#reportCompaction(record, event);
 			onDelivery?.(delivery);
 			await delivery;
 			if (promptTurn && !this.#canDeliver(record, promptTurn)) return;
@@ -3649,7 +3629,9 @@ export class AcpAgent implements Agent {
 		if (promptTurn && !this.#canDeliver(record, promptTurn)) return;
 		if (
 			(event.type === "message_end" && event.message.role === "assistant") ||
-			(event.type === "auto_compaction_end" && event.result !== undefined && !event.aborted)
+			((event.type === "auto_compaction_end" || event.type === "manual_compaction_end") &&
+				event.result !== undefined &&
+				!event.aborted)
 		) {
 			await this.#pushUsageUpdate(record);
 			if (promptTurn && !this.#canDeliver(record, promptTurn)) return;
@@ -3759,13 +3741,16 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	/** Open or close the compaction entity of an automatic context-rewriting compaction. */
-	async #reportAutoCompaction(
+	/** Open or close the compaction entity for a context-rewriting compaction. */
+	async #reportCompaction(
 		record: ManagedSessionRecord,
-		event: Extract<AgentSessionEvent, { type: "auto_compaction_start" | "auto_compaction_end" }>,
+		event: Extract<
+			AgentSessionEvent,
+			{ type: "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" }
+		>,
 	): Promise<void> {
-		if (event.type === "auto_compaction_start") {
-			await record.compaction.start("automatic");
+		if (event.type === "auto_compaction_start" || event.type === "manual_compaction_start") {
+			await record.compaction.start(event.type === "manual_compaction_start" ? "manual" : "automatic");
 			return;
 		}
 		let outcome: CompactionOutcome;
