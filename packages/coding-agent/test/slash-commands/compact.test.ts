@@ -7,7 +7,7 @@ import { acpSlash, tuiSlash } from "../helpers/codingagen-29";
 const acp = () => {
 	const compact = vi.fn(async (_instructions?: string, _options?: CompactOptions) => {});
 	const backgroundTasks: Promise<void>[] = [];
-	const h = acpSlash({ compact, getContextUsage: () => undefined });
+	const h = acpSlash({ compact, getContextUsage: () => undefined, subscribe: () => () => {} });
 	return { compact, backgroundTasks, ...h };
 };
 
