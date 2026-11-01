@@ -374,7 +374,7 @@ type PromptQueueState = {
  * about to stream; the queue callback consumes the mark when the slot is
  * created and resolves the wire response `cancelled` without starting the run.
  */
-type PromptDispatchCancellation = { cancelled: boolean };
+type PromptDispatchCancellation = { cancelled: boolean; wake: () => void; promise: Promise<void> };
 
 type PromptTurnState = {
 	abortController: AbortController;
@@ -643,7 +643,8 @@ type ManagedSessionRecord = {
 	publishedTitle: string | null | undefined;
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
-	pendingLifetimeNotifications: AcpLifetimeNotification[] | undefined;
+	pendingLifetimeEvents: Array<{ event: AgentSessionEvent; autonomous: boolean }> | undefined;
+	lifetimeReplay: Promise<void> | undefined;
 	// Relays task-tool subagents as ACP subagents-RFD child sessions; set only when the
 	// client advertises `subagents`. Released in `#disposeSessionRecord`.
 	subagentRelay: AcpSubagentRelay | undefined;
@@ -1951,10 +1952,16 @@ export class AcpAgent implements Agent {
 		// A cancel that lands between this prompt's wire acceptance and its
 		// turn slot creation must still stop it (the client believes it stopped
 		// the session). The carrier is marked by cancel() and consumed below.
-		const cancellation: PromptDispatchCancellation = { cancelled: false };
+		const wake = Promise.withResolvers<void>();
+		const cancellation: PromptDispatchCancellation = { cancelled: false, wake: wake.resolve, promise: wake.promise };
 		record.pendingPromptDispatches.push(cancellation);
 		try {
 			return await this.#queuePrompt(record, async () => {
+				if (record.lifetimeReplay) {
+					await Promise.race([record.lifetimeReplay, cancellation.promise]);
+					this.#throwIfRecordClosed(record);
+					if (cancellation.cancelled) return { stopReason: "cancelled" };
+				}
 				const previousTurn = record.promptTurn;
 				if (previousTurn) {
 					// Wait for any prompt that's still settling or whose cancel cleanup is
@@ -2338,6 +2345,7 @@ export class AcpAgent implements Agent {
 		// stream after the client believes it stopped the session.
 		for (const cancellation of record.pendingPromptDispatches) {
 			cancellation.cancelled = true;
+			cancellation.wake();
 		}
 		const promptTurn = record.promptTurn;
 		// A turn whose cancel cleanup is still unwinding counts as in
@@ -3167,7 +3175,8 @@ export class AcpAgent implements Agent {
 			publishedTitle: undefined,
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
-			pendingLifetimeNotifications: undefined,
+			pendingLifetimeEvents: undefined,
+			lifetimeReplay: undefined,
 			subagentRelay: undefined,
 			asyncTaskRelay: undefined,
 			sentGoal: undefined,
@@ -3196,13 +3205,28 @@ export class AcpAgent implements Agent {
 	}
 
 	#handleLifetimeEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
-		if (event.type === "goal_updated") {
-			this.#trackLifetimeDelivery(record, event.type, this.#pushGoalUpdate(record, event.goal));
+		const configOrGoal =
+			event.type === "thinking_level_changed" || event.type === "model_changed" || event.type === "goal_updated";
+		if (!record.lifetimeUpdatesReady && configOrGoal) return; // The bootstrap snapshot supplies these values.
+		const autonomous = !configOrGoal && !isPromptTurnInFlight(record.promptTurn);
+		if (!record.lifetimeUpdatesReady || record.lifetimeReplay) {
+			(record.pendingLifetimeEvents ??= []).push({ event, autonomous });
 			return;
 		}
-		if (event.type !== "thinking_level_changed" && event.type !== "model_changed" && !isPromptTurnInFlight(record.promptTurn)) {
-			this.#trackLifetimeDelivery(record, event.type, this.#handleAutonomousEvent(record, event));
+		this.#trackLifetimeDelivery(record, event.type, this.#dispatchLifetimeEvent(record, event, autonomous));
+	}
+
+	async #dispatchLifetimeEvent(
+		record: ManagedSessionRecord,
+		event: AgentSessionEvent,
+		autonomous: boolean,
+	): Promise<void> {
+		if (event.type === "goal_updated") {
+			await this.#pushGoalUpdate(record, event.goal);
+			return;
 		}
+		if (autonomous) await this.#handleAutonomousEvent(record, event);
+		if (record.closedError || this.#connection.signal.aborted) return;
 		const sessionId = record.protocolSessionId;
 		let notification: AcpLifetimeNotification;
 		if (event.type === "auto_compaction_start") {
@@ -3247,32 +3271,36 @@ export class AcpAgent implements Agent {
 				},
 			};
 		} else {
-			if (
-				record.lifetimeUpdatesReady &&
-				(event.type === "thinking_level_changed" || event.type === "model_changed")
-			) {
-				this.#trackLifetimeDelivery(record, event.type, this.#pushConfigOptionUpdate(record));
+			if (event.type === "thinking_level_changed" || event.type === "model_changed") {
+				await this.#pushConfigOptionUpdate(record);
 			}
 			return;
 		}
-		if (record.lifetimeUpdatesReady) this.#deliverLifetimeNotification(record, notification);
-		else (record.pendingLifetimeNotifications ??= []).push(notification);
-	}
-
-	#deliverLifetimeNotification(record: ManagedSessionRecord, notification: AcpLifetimeNotification): void {
-		this.#trackLifetimeDelivery(
-			record,
-			notification.method,
-			this.#connection.extNotification(notification.method, notification.params),
-		);
+		await this.#connection.extNotification(notification.method, notification.params);
 	}
 
 	#activateLifetimeUpdates(record: ManagedSessionRecord): void {
 		if (record.lifetimeUpdatesReady) return;
 		record.lifetimeUpdatesReady = true;
-		const pending = record.pendingLifetimeNotifications;
-		record.pendingLifetimeNotifications = undefined;
-		for (const notification of pending ?? []) this.#deliverLifetimeNotification(record, notification);
+		if (!record.pendingLifetimeEvents?.length) return;
+		const replay = Promise.resolve().then(async () => {
+			while (record.pendingLifetimeEvents?.length) {
+				const { event, autonomous } = record.pendingLifetimeEvents.shift()!;
+				try {
+					await this.#dispatchLifetimeEvent(record, event, autonomous);
+				} catch (error) {
+					logger.warn("Failed to deliver ACP lifetime update", {
+						acpSessionId: record.protocolSessionId,
+						eventType: event.type,
+						error,
+					});
+				}
+			}
+			record.pendingLifetimeEvents = undefined;
+			record.lifetimeReplay = undefined;
+		});
+		record.lifetimeReplay = replay;
+		this.#trackLifetimeDelivery(record, "replay", replay);
 	}
 
 	#trackLifetimeDelivery(record: ManagedSessionRecord, eventType: string, delivery: Promise<void>): void {
@@ -3503,6 +3531,7 @@ export class AcpAgent implements Agent {
 		}
 		try {
 			await this.#forwardSessionEvent(record, event);
+			if (record.closedError || this.#connection.signal.aborted) return;
 			if (event.type === "agent_end") {
 				await this.#flushMissedFinalAssistantText(record, event);
 				await this.#flushUnreportedTurnError(record, undefined, event);
@@ -6123,6 +6152,7 @@ export class AcpAgent implements Agent {
 
 	async #closeManagedSession(sessionId: string, record: ManagedSessionRecord): Promise<void> {
 		record.closedError ??= RequestError.sessionNotFound(sessionId);
+		for (const cancellation of record.pendingPromptDispatches) cancellation.wake();
 		await this.#serialize(`thread:${sessionId}`, () =>
 			this.#serialize(`session:${record.session.sessionId}`, async () => {
 				if (this.#sessions.get(sessionId) !== record) return;
@@ -6150,7 +6180,7 @@ export class AcpAgent implements Agent {
 	async #disposeSessionRecord(record: ManagedSessionRecord, reason?: postmortem.Reason): Promise<void> {
 		record.lifetimeUnsubscribe?.();
 		record.commandMetadataUnsubscribe?.();
-		record.pendingLifetimeNotifications = undefined;
+		record.pendingLifetimeEvents = undefined;
 		// Delivers the end of children still running before the session kills them,
 		// but a client that stops reading must not hold the close: this path is also
 		// the fallback when cancel cleanup times out.
