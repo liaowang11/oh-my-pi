@@ -514,6 +514,8 @@ import {
 import { cfgEditRecoverInlineEdits } from "./edit/settings";
 import { cfgGoalEnabled } from "./goals/settings";
 import {
+	cfgAcpRenderMermaid,
+	cfgAcpRenderSvg,
 	cfgImagesEvictionStep,
 	cfgImagesNoAutoResize,
 	cfgImagesBlockImages,
@@ -1234,6 +1236,12 @@ export interface CreateAgentSessionOptions {
 	printMode?: boolean;
 	/** Foreground-window policy inherited from the root host. */
 	timedPromotion?: boolean;
+	/**
+	 * Replies render in an ACP client. The `acp.renderMermaid` / `acp.renderSvg` settings
+	 * then decide which figures the system prompt invites; table charts stay TUI-only.
+	 * Ignored for subagents and when `tuiTranscript` is set. Default: false.
+	 */
+	acpTranscript?: boolean;
 	/**
 	 * Name the unnamed session from the operator's messages once each reply begins
 	 * (see `title.generator`). Only the interactive TUI sets this; ignored for subagents. Default: false.
@@ -2442,6 +2450,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const agentKind: AgentKind = isSubagentSession ? SUB_AGENT_RULE_NAME : MAIN_AGENT_RULE_NAME;
 	// Visuals (Mermaid, SVG figures, table charts) are drawn only in the top-level TUI transcript.
 	const tuiTranscript = options.tuiTranscript === true && !isSubagentSession;
+	const acpTranscript = options.acpTranscript === true && !tuiTranscript && !isSubagentSession;
 	const resolvedAgentName = (options.agentName ?? agentKind).trim().toLowerCase();
 	const rawRulesPromise =
 		options.rules !== undefined
@@ -5203,8 +5212,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				subagent: agentKind === "sub",
 				agentMessaging: isIrcEnabled(settings, options.taskDepth ?? 0, isSubagentSession),
 				mcpUriAccess: options.mcpServers?.length !== 0,
-				renderMermaid: tuiTranscript && cfgTuiRenderMermaid.get(settings),
-				renderSvg: tuiTranscript && cfgTuiRenderSvg.get(settings),
+				renderMermaid: tuiTranscript
+					? cfgTuiRenderMermaid.get(settings)
+					: acpTranscript && cfgAcpRenderMermaid.get(settings),
+				renderSvg: tuiTranscript ? cfgTuiRenderSvg.get(settings) : acpTranscript && cfgAcpRenderSvg.get(settings),
 				renderEmbeds: tuiTranscript && cfgTuiRenderEmbeds.get(settings),
 				autoGraph: tuiTranscript && cfgTuiAutoGraph.get(settings) !== "off",
 				renderBlocks: tuiTranscript,
