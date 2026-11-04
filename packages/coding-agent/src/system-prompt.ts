@@ -49,6 +49,8 @@ import { AGENTS_MD_LIMIT, buildWorkspaceTree, type WorkspaceTree } from "./works
 import { combine } from "./config/registry";
 import { cfgTtsrBuiltinRules, cfgTtsrDisabledRules, cfgTtsrEnabled } from "./export/ttsr-settings";
 import {
+	cfgAcpRenderMermaid,
+	cfgAcpRenderSvg,
 	cfgTuiAutoGraph,
 	cfgTuiReactions,
 	cfgTuiRenderEmbeds,
@@ -95,6 +97,8 @@ export const cfgSystemPromptInputs = combine({
 	renderMermaid: cfgTuiRenderMermaid,
 	renderSvg: cfgTuiRenderSvg,
 	renderEmbeds: cfgTuiRenderEmbeds,
+	acpRenderMermaid: cfgAcpRenderMermaid,
+	acpRenderSvg: cfgAcpRenderSvg,
 	autoGraph: cfgTuiAutoGraph,
 	reactions: cfgTuiReactions,
 	// Rendered into the bash/eval/task tool descriptions (inline catalog) or read by
