@@ -656,6 +656,8 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			// ACP defers `ask` and reserve-policy confirmation until client capabilities are known.
 			interactivePrompts: factoryOptions?.interactivePrompts,
 			deferUsageReserveConfirmation: true,
+			// Replies render in the ACP client; `acp.render*` settings pick the figures to invite.
+			acpTranscript: true,
 			enableMCP: false,
 			titleSystemPrompt,
 			eventBus,

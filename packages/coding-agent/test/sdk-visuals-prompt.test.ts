@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
@@ -46,5 +47,36 @@ describe("visuals guidance in the system prompt", () => {
 		const rpc = await branchesFor({ hasUI: true });
 		expect(rpc).toContain("chrome");
 		expect(rpc).toContain("personality");
+	});
+
+	it("is offered to an ACP session per figure the user turned on for ACP clients", async () => {
+		await using kit = new LeanSessionKit("@omp-sdk-visuals-prompt-acp-");
+		const promptFor = async (
+			options: Partial<CreateAgentSessionOptions>,
+			overrides: Readonly<Record<string, unknown>> = {},
+		) =>
+			(
+				await kit.start({ agentDir: kit.dir.join("agent"), settings: Settings.isolated(overrides), ...options })
+			).systemPrompt.join("\n");
+		const acpOn = { "acp.renderMermaid": true, "acp.renderSvg": true };
+
+		const both = await promptFor({ hasUI: true, acpTranscript: true }, acpOn);
+		expect(both).toContain("```mermaid");
+		expect(both).toContain("```svg");
+		// Table charts are a TUI-only feature; ACP never invites them.
+		expect(both).not.toContain("charts it underneath");
+
+		const mermaidOnly = await promptFor({ hasUI: true, acpTranscript: true }, { "acp.renderMermaid": true });
+		expect(mermaidOnly).toContain("```mermaid");
+		expect(mermaidOnly).not.toContain("```svg");
+
+		// Off by default, ignored outside ACP, and never reaches ACP subagents.
+		const acpDefault = await promptFor({ hasUI: true, acpTranscript: true });
+		const rpc = await promptFor({ hasUI: true }, acpOn);
+		const subagent = await promptFor({ hasUI: true, acpTranscript: true, taskDepth: 1 }, acpOn);
+		for (const prompt of [acpDefault, rpc, subagent]) {
+			expect(prompt).not.toContain("```mermaid");
+			expect(prompt).not.toContain("```svg");
+		}
 	});
 });
