@@ -136,7 +136,7 @@ export function parseComposerPredictions(reply: string, max: number): string[] |
  * without per-message effort, e.g. Gemini through OpenRouter) thinking alone can spend the cap and end
  * the turn with no reply.
  */
-function capFits(session: AgentViewSession): boolean {
+function capFits(session: PredictionSession): boolean {
 	const model = session.model;
 	if (!model || !session.ephemeralMaxTokensPreservesRequest()) return false;
 	return !model.reasoning || shouldDisableReasoning(session.thinkingLevel) || takesPerMessageEffort(model);
@@ -147,6 +147,103 @@ function parseReply(reply: string, alternatives: boolean): string[] | undefined 
 	if (alternatives) return parseComposerPredictions(reply, MAX_PREDICTION_CHOICES);
 	const text = parseComposerPrediction(reply);
 	return text === undefined ? undefined : [text];
+}
+
+/** The session surface a next-message prediction runs on. */
+export type PredictionSession = Pick<
+	AgentViewSession,
+	"runEphemeralTurn" | "ephemeralMaxTokensPreservesRequest" | "sessionManager" | "model" | "thinkingLevel"
+>;
+
+/**
+ * Run the prediction side turn on `session`'s model and context (the same prompt prefix, so it reads
+ * the prompt cache) and return the user's likely next messages, most likely first, or `undefined`
+ * when the model skipped or replied with nothing usable. The request's usage is recorded under
+ * `usageTarget` (the journal session id and the entry it branched from) even when it fails or the caller no
+ * longer wants the reply. `offer` is called with the parsed choices before the finished reply's usage is
+ * journaled and returns whether they were offered, so the record says so. Throws when the request fails or
+ * `signal` aborts it.
+ */
+export async function predictNextMessages(
+	session: PredictionSession,
+	options: {
+		alternatives: boolean;
+		signal: AbortSignal;
+		usageTarget: { sessionId: string; parentId: string | null };
+		offer?: (choices: string[] | undefined) => boolean;
+	},
+): Promise<string[] | undefined> {
+	let offeredReply: string | undefined;
+	// A finished reply's usage is journaled once the request settles, so its record can say whether the reply was
+	// offered. Attempts that did not finish are journaled as they arrive.
+	let pendingUsage: AssistantMessage | undefined;
+	try {
+		const { replyText, assistantMessage } = await session.runEphemeralTurn({
+			promptText: prompt.render(composerPredictionPrompt, {
+				skip: SKIP_REPLY,
+				choices: options.alternatives ? MAX_PREDICTION_CHOICES : undefined,
+			}),
+			maxTokens: capFits(session) ? PREDICTION_MAX_TOKENS : undefined,
+			minimizeEffort: true,
+			signal: options.signal,
+			onUsage: message => {
+				if (pendingUsage) recordUsage(session, options.usageTarget, pendingUsage);
+				pendingUsage = undefined;
+				if (message.stopReason === "stop") pendingUsage = message;
+				else recordUsage(session, options.usageTarget, message);
+			},
+		});
+		const choices = parseReply(replyText, options.alternatives);
+		if (!choices && assistantMessage.stopReason === "length") {
+			logger.debug("Composer prediction ran out of output tokens before a usable reply", {
+				model: session.model,
+				outputTokens: assistantMessage.usage.output,
+			});
+		}
+		if (options.offer?.(choices)) offeredReply = replyText;
+		return choices;
+	} finally {
+		if (pendingUsage) recordUsage(session, options.usageTarget, pendingUsage, offeredReply);
+	}
+}
+
+/**
+ * Journal one billed attempt. A finished reply records whether it was `offered`, the only kind `restore()` revives;
+ * an offered one keeps the text that was offered, which a provider's final message can lack.
+ */
+function recordUsage(
+	session: PredictionSession,
+	target: { sessionId: string; parentId: string | null },
+	message: AssistantMessage,
+	offeredReply?: string,
+): void {
+	try {
+		// The prompt is a static template, so only the reply is kept.
+		const completion = completionRecord(undefined, message);
+		if (message.stopReason === "stop") {
+			completion.offered = offeredReply !== undefined;
+			if (offeredReply !== undefined && offeredReply.length <= COMPLETION_TEXT_MAX_CHARS) {
+				completion.reply = offeredReply;
+			}
+		}
+		session.sessionManager.appendModelUsage(
+			{
+				purpose: USAGE_PURPOSE,
+				api: message.api,
+				provider: message.provider,
+				model: message.model,
+				usage: message.usage,
+				stopReason: message.stopReason,
+				errorMessage: message.errorMessage,
+				duration: message.duration,
+				ttft: message.ttft,
+				completion,
+			},
+			target,
+		);
+	} catch (error) {
+		logger.debug("Failed to persist composer prediction usage", { error: String(error) });
+	}
 }
 
 /**
@@ -341,44 +438,23 @@ export class ComposerPredictionController {
 		const deadline = AbortSignal.timeout(this.#deadlineMs ?? cfgComposerPredictionTimeoutMs.get(this.#ctx.settings));
 		let outcome: PredictionOutcome = "error";
 		let offered: number | undefined;
-		let offeredReply: string | undefined;
-		// A finished reply's usage is journaled once the request settles, so its record can say whether the reply was
-		// offered. Attempts that did not finish are journaled as they arrive.
-		let pendingUsage: AssistantMessage | undefined;
 		try {
-			const { replyText, assistantMessage } = await source.session.runEphemeralTurn({
-				promptText: prompt.render(composerPredictionPrompt, {
-					skip: SKIP_REPLY,
-					choices: alternatives ? MAX_PREDICTION_CHOICES : undefined,
-				}),
-				maxTokens: capFits(source.session) ? PREDICTION_MAX_TOKENS : undefined,
-				minimizeEffort: true,
+			await predictNextMessages(source.session, {
+				alternatives,
 				signal: AbortSignal.any([abort.signal, deadline]),
-				onUsage: message => {
-					if (pendingUsage) this.#recordUsage(source, pendingUsage);
-					pendingUsage = undefined;
-					if (message.stopReason === "stop") pendingUsage = message;
-					else this.#recordUsage(source, message);
+				usageTarget: { sessionId: source.sessionId, parentId: source.leafId },
+				offer: choices => {
+					outcome = this.#offer(source, abort, choices);
+					if (outcome !== "offered") return false;
+					offered = choices?.length;
+					return true;
 				},
 			});
-			const choices = parseReply(replyText, alternatives);
-			if (!choices && assistantMessage.stopReason === "length") {
-				logger.debug("Composer prediction ran out of output tokens before a usable reply", {
-					model: source.model,
-					outputTokens: assistantMessage.usage.output,
-				});
-			}
-			outcome = this.#offer(source, abort, choices);
-			if (outcome === "offered") {
-				offered = choices?.length;
-				offeredReply = replyText;
-			}
 		} catch (error) {
 			outcome = abort.signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "error";
 			if (outcome === "error") logger.debug("Composer prediction failed", { error: String(error) });
 		} finally {
 			if (this.#abort === abort) this.#abort = undefined;
-			if (pendingUsage) this.#recordUsage(source, pendingUsage, offeredReply);
 		}
 		recordPredictionRequest(outcome, source.model, performance.now() - startedAt, offered, this.#meterProvider);
 	}
@@ -391,40 +467,6 @@ export class ComposerPredictionController {
 		// Counted as shown by the composer's first frame that paints it (`shown()`), not here.
 		this.#prediction.set({ choices, source, shownAt: undefined, acceptDelayMs: undefined, rank: undefined });
 		return "offered";
-	}
-
-	/**
-	 * Journal one billed attempt. A finished reply records whether it was `offered`, the only kind `restore()` revives;
-	 * an offered one keeps the text that was offered, which a provider's final message can lack.
-	 */
-	#recordUsage(source: PredictionSource, message: AssistantMessage, offeredReply?: string): void {
-		try {
-			// The prompt is a static template, so only the reply is kept.
-			const completion = completionRecord(undefined, message);
-			if (message.stopReason === "stop") {
-				completion.offered = offeredReply !== undefined;
-				if (offeredReply !== undefined && offeredReply.length <= COMPLETION_TEXT_MAX_CHARS) {
-					completion.reply = offeredReply;
-				}
-			}
-			source.session.sessionManager.appendModelUsage(
-				{
-					purpose: USAGE_PURPOSE,
-					api: message.api,
-					provider: message.provider,
-					model: message.model,
-					usage: message.usage,
-					stopReason: message.stopReason,
-					errorMessage: message.errorMessage,
-					duration: message.duration,
-					ttft: message.ttft,
-					completion,
-				},
-				{ sessionId: source.sessionId, parentId: source.leafId },
-			);
-		} catch (error) {
-			logger.debug("Failed to persist composer prediction usage", { error: String(error) });
-		}
 	}
 
 	#isCurrent(source: PredictionSource): boolean {
