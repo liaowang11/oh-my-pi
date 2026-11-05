@@ -156,6 +156,7 @@ export function createAgentsHubDeps(
 				model: selectedModel,
 				systemPrompt: [prompt.render(agentCreationArchitectPrompt, {})],
 				hasUI: false,
+				enableIrc: false,
 				enableLsp: false,
 				enableMCP: false,
 				disableExtensionDiscovery: true,

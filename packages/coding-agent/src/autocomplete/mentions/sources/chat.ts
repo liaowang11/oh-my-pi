@@ -23,6 +23,7 @@ export class ChatMentionSource implements MentionSource {
 
 	/** Warm history titles without loading transcripts or waiting for the mesh. */
 	warm(): Promise<void> {
+		this.#peers.warm();
 		return this.#history.warm();
 	}
 
@@ -32,9 +33,14 @@ export class ChatMentionSource implements MentionSource {
 	}
 
 	async queryAsync(query: MentionQuery, signal: AbortSignal): Promise<MentionSourceResult | null> {
+		// Messaging peers (fork) list asynchronously alongside the history refresh.
+		const [history, refreshed] = await Promise.all([
+			this.#history.queryAsync(query, signal, this.#peers.querySync(query).sessionIds),
+			this.#peers.queryAsync(query, signal),
+		]);
 		const peers = this.#peers.querySync(query);
-		const history = await this.#history.queryAsync(query, signal, peers.sessionIds);
-		return history && withPeers(peers, history);
+		if (history) return withPeers(peers, history);
+		return refreshed && !signal.aborted ? withPeers(peers, this.#history.querySync(query, peers.sessionIds)) : null;
 	}
 }
 
@@ -52,5 +58,6 @@ function withPeers(peers: PeerMentionsResult, history: MentionSourceResult): Men
 		bestTier: peers.bestTier < history.bestTier ? peers.bestTier : history.bestTier,
 		total: peers.total + history.total,
 		available: peers.available || history.available,
+		...(peers.loading && !history.loading ? { loading: true } : {}),
 	};
 }

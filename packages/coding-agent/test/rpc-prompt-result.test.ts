@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import {
 	RpcExtensionUserMessageTracker,
@@ -19,6 +19,7 @@ import { type AgentSession, type AgentSessionEvent, PromptDroppedError } from ".
 import type { CostCapRefusal } from "../src/session/cost-gate";
 import { USER_INTERRUPT_LABEL } from "../src/session/messages";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { isDisplayableQueuedMessage } from "../src/session/queued-messages";
 import { fakeSettleSession } from "./helpers/settle-session";
 import { createTestSession, disposeTestSessions, onDispose } from "./helpers/t-agent-session-7";
 
@@ -549,6 +550,66 @@ describe("RpcPromptResults", () => {
 		results.observe(agentEnd([assistant()]));
 		await flushFrames();
 		expect(frames).toEqual([outcome("req_1")]);
+	});
+
+	test("reports an aborted joined RPC prompt with only a hidden follow-up still queued", async () => {
+		const agent = new Agent();
+		const frames: object[] = [];
+		const session = {
+			isStreaming: true,
+			hasAdmittedSubmission: false,
+			agent,
+			get queuedMessageCount() {
+				return (
+					agent.peekSteeringQueue().filter(isDisplayableQueuedMessage).length +
+					agent.peekFollowUpQueue().filter(isDisplayableQueuedMessage).length
+				);
+			},
+			isRunActive: false,
+		};
+		const results = new RpcPromptResults(session, frame => frames.push(frame));
+		results.observe(agentStart);
+		const ticket = results.begin("joined");
+		// The joined user message was consumed before the interrupt; only hidden extension work remains.
+		agent.followUp({
+			role: "custom",
+			customType: "extension-hidden",
+			content: "later",
+			display: false,
+			timestamp: 0,
+			attribution: "agent",
+		});
+		results.settle(ticket);
+		session.isStreaming = false;
+		results.observe({
+			type: "agent_end",
+			messages: [assistant({ stopReason: "aborted" })],
+		});
+		await flushFrames();
+
+		expect(agent.hasQueuedMessages()).toBe(true);
+		expect(frames).toEqual([
+			{ type: "prompt_result", id: "joined", agentInvoked: true, status: "aborted", sessionSettled: true },
+		]);
+	});
+
+	test("print's queue override keeps attribution pending until the raw queue drains", () => {
+		const { session } = createHarness();
+		session.isStreaming = true;
+		let rawQueueDrained = false;
+		const attributed: (AgentMessage | undefined)[] = [];
+		const results = new RpcPromptResults(session, undefined, undefined, { queueDrained: () => rawQueueDrained });
+		const ticket = results.begin(undefined, message => attributed.push(message));
+		results.settle(ticket);
+		results.observe(agentEnd([assistant({ stopReason: "stop" })]));
+		expect(attributed).toEqual([]);
+
+		rawQueueDrained = true;
+		session.isStreaming = false;
+		const finalAnswer = assistant({ content: [{ type: "text", text: "CLI answer after hidden follow-up" }] });
+		results.observe(agentEnd([finalAnswer]));
+		results.observe(agentEnd([assistant({ content: [{ type: "text", text: "unrelated message answer" }] })]));
+		expect(attributed).toEqual([finalAnswer]);
 	});
 
 	test("reports the prompt's own run when a stale agent_end arrives after acceptance", async () => {

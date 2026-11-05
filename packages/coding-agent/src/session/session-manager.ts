@@ -173,6 +173,7 @@ import {
 	SessionWriteConflictError,
 } from "./session-storage";
 import {
+	cleanSessionTitle,
 	parseTitleSlotFromContent,
 	type SessionTitleUpdate,
 	serializeTitleSlot,
@@ -3081,10 +3082,7 @@ export class SessionManager {
 
 	/** `raw` as {@link SessionManager.setSessionName} stores it; empty when it would be refused. */
 	static normalizeSessionTitle(raw: string): string {
-		return raw
-			.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
-			.replace(/ +/g, " ")
-			.trim();
+		return cleanSessionTitle(raw);
 	}
 
 	/** Puts a binary blob into the blob store and returns the blob reference. */
@@ -4738,7 +4736,7 @@ export class SessionManager {
 		if (this.#released) return false;
 		if (this.#titleSource === "user" && source === "auto") return false;
 
-		const title = SessionManager.normalizeSessionTitle(name);
+		const title = cleanSessionTitle(name);
 		if (!title) return false;
 
 		const previousTitle = this.#sessionName;
@@ -6087,7 +6085,7 @@ export class SessionManager {
 		patch: { title?: string; archived?: boolean },
 		storage: SessionStorage = new FileSessionStorage(),
 	): Promise<void> {
-		const title = patch.title === undefined ? undefined : SessionManager.#cleanTitle(patch.title) || undefined;
+		const title = patch.title === undefined ? undefined : cleanSessionTitle(patch.title) || undefined;
 		const [prefix] = await storage.readTextSlices(session.path, SESSION_TITLE_SLOT_BYTES, 0);
 		const slot = titleUpdateFromSlot(parseTitleSlotFromContent(prefix));
 		if (slot) {

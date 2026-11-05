@@ -74,6 +74,7 @@ import {
 import { PipeTextSources, TextTap } from "../job-widgets";
 import bashDescription from "../prompts/tools/bash.md" with { type: "text" };
 import { enforceInlineByteCap, saveOutputArtifact } from "./streaming-output";
+import { messagingEnvFor } from "../session/messaging-host";
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
@@ -1318,6 +1319,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			sanitizeOutput?: (text: string) => string;
 			/** `urlmap` commands for the session's URL paths ({@link shellMounts}). */
 			mounts: string;
+			/** Inherited variables the program must not see. */
+			stripEnv?: readonly string[];
 		},
 	): Promise<BashInteractiveResult> {
 		const seed = await this.#sessionSeed(run.sessionId, run.hostCwd, run.signal);
@@ -1334,6 +1337,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				...shellProcessCommand({ command: run.command, source, cwd: run.urlCwd }),
 				cwd: run.hostCwd,
 				env: { ...seed.env, ...run.sessionEnv },
+				stripEnv: run.stripEnv,
 				timeoutMs: run.timeoutMs,
 				signal: run.signal,
 				allocateArtifact: this.session.allocateOutputArtifact,
@@ -1798,10 +1802,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						}
 					: undefined;
 				const wallTimeStart = performance.now();
+				const messagingEnv = messagingEnvFor(this.session.messagingSession);
 				try {
 					const result = await executeBash(options.command, {
 						cwd: options.commandCwd,
-						env: options.sessionEnv,
+						env: { ...options.sessionEnv, ...messagingEnv.set },
 						minimize: !nativeShapingOff(this.session),
 						sessionKey: options.sessionId,
 						isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === options.sessionId,
@@ -1819,6 +1824,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							notify,
 							notifyAllowance,
 						}),
+						stripEnv: this.session.messagingSession?.messaging ? undefined : messagingEnv.strip,
 						signal: runSignal,
 						gitGuard: cfgBashGitGuard.get(this.session.settings),
 						ovnfs: ovnfsCommand(this.session.settings),
@@ -2370,6 +2376,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				toolCommands: job.toolCommands(),
 			});
 		}
+		const messagingEnv = messagingEnvFor(this.session.messagingSession);
+		const stripEnv = this.session.messagingSession?.messaging ? undefined : messagingEnv.strip;
 
 		const interactiveUi = canUseInteractiveBashPty(pty === true, ctx) ? ctx?.ui : undefined;
 		if (pty && !interactiveUi) {
@@ -2404,22 +2412,24 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					hostCwd,
 					urlCwd: virtualCwd,
 					sessionId,
-					sessionEnv,
+					sessionEnv: { ...sessionEnv, ...messagingEnv.set },
 					timeoutMs,
 					signal,
 					mounts: await shellMounts(sessionResolveContext(this.session, { signal }), approvalTier),
 					sanitizeOutput,
+					stripEnv,
 				})
 			: // executeBash runs its OWN direnv preflight internally — pass the RAW
 				// command here so the unset prefix is not applied twice.
 				await executeBash(command, {
 					cwd: commandCwd,
-					env: sessionEnv,
+					env: { ...sessionEnv, ...messagingEnv.set },
 					sessionKey: sessionId,
 					minimize: !nativeShapingOff(this.session),
 					isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === sessionId,
 					timeout: timeoutMs ?? 0,
 					deadline,
+					stripEnv,
 					signal,
 					backgroundJobs: shellJobLaunch(this.session, {
 						sessionId,

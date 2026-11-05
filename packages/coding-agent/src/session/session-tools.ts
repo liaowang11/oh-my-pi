@@ -1787,6 +1787,10 @@ export class SessionTools {
 		return resolved;
 	}
 
+	get explicitAutoApproveMode(): boolean {
+		return this.#isExplicitAutoApproveMode();
+	}
+
 	#isExplicitAutoApproveMode(): boolean {
 		return (
 			this.#autoApprove ||
