@@ -64,6 +64,7 @@ import {
 	sessionFilesFromDisk,
 	transcriptFiles,
 } from "./registry-helpers";
+import { renderOtherSessionsSection } from "../session/messaging-host";
 import type {
 	InternalResource,
 	InternalUrl,
@@ -605,7 +606,11 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		const agentId = url.rawHost || url.hostname;
 		if (!agentId) {
 			const { visible, root, storage } = await this.#roster(context);
-			const content = await this.#renderIndex(visible, root, storage);
+			const localIndex = await this.#renderIndex(visible, root, storage);
+			const others = context?.session
+				? await renderOtherSessionsSection(context.session, context.signal)
+				: undefined;
+			const content = others ? `${localIndex}\n\n${others}` : localIndex;
 			return {
 				url: url.href,
 				content,

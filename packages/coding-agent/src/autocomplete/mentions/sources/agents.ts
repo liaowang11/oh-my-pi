@@ -11,10 +11,12 @@
 import * as path from "node:path";
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import { agentMesh } from "../../../irc/mesh";
 import type { MeshPeer } from "../../../irc/mesh-protocol";
 import type { AgentStatus } from "../../../registry/agent-registry";
 import { FuzzyQuery, FuzzyText } from "../../../utils/fuzzy";
+import { previewLine, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
 import {
 	MATCH_TIER,
 	type MatchTier,
@@ -26,6 +28,8 @@ import {
 } from "../types";
 
 const MAX_PEER_ITEMS = 25;
+/** How long a listing of messaging peers is reused before the next query re-lists. */
+const MESSAGING_PEERS_TTL_MS = 5_000;
 
 /** The part of the mesh link (`AgentMesh`) the peers source reads. */
 export interface MentionMesh {
@@ -38,6 +42,23 @@ export interface MentionMesh {
 export interface PeersMentionHost {
 	/** Foreign mesh peers; defaults to `agentMesh()`. */
 	readonly mesh?: () => MentionMesh | undefined;
+	/**
+	 * Local top-level sessions reachable through cross-session messaging (fork).
+	 * Their rows insert `@name`, which the prompt expands into a session note.
+	 * Returns none where this session can't list peers.
+	 */
+	readonly messagingPeers?: (signal?: AbortSignal) => Promise<readonly MessagingPeer[]>;
+}
+
+/** A cross-session messaging peer: its claimed name (or short id) and working directory. */
+export interface MessagingPeer {
+	readonly name: string;
+	readonly cwd: string;
+}
+
+/** The `@name` token for a messaging peer, quoted (inner quotes escaped) unless the name is a plain word. */
+export function messagingPeerToken(name: string): string {
+	return `@${/^[A-Za-z0-9_-]+$/.test(name) ? name : `"${name.replace(/"/g, '\\"')}"`}`;
 }
 
 function statusTone(status: AgentStatus | "unknown"): TspTone {
@@ -147,12 +168,69 @@ function buildPeerItem(peer: MeshPeer, folder: string | undefined, tier: MatchTi
 	};
 }
 
+function buildMessagingPeerItem(peer: MessagingPeer, tier: MatchTier): MentionItem {
+	const token = messagingPeerToken(peer.name);
+	// Names and directories come from other processes: keep terminal controls out of the palette.
+	const title = previewLine(sanitizeDisplaySingleLine(peer.name), TRUNCATE_LENGTHS.LINE);
+	const detail = previewLine(sanitizeDisplaySingleLine(`session · ${peer.cwd}`), TRUNCATE_LENGTHS.LINE);
+	return {
+		category: "chat",
+		tier,
+		value: token,
+		insertText: token,
+		appendSpace: true,
+		label: title,
+		description: detail,
+		nativeDetail: "session",
+		icon: currentTheme().symbols.symbol("mention.peer"),
+		iconName: "users",
+		pickerItem: {
+			id: `session-peer:${token}`,
+			label: title,
+			detail,
+			badges: [{ text: "session", tone: "accent" }],
+		},
+	};
+}
+
 /** Live peer matches for Chat, excluding subagents. */
 export class PeerMentions implements MentionPart {
 	readonly #host: PeersMentionHost;
+	#messagingPeers: readonly MessagingPeer[] = [];
+	#messagingPeersAt = 0;
 
 	constructor(host: PeersMentionHost = {}) {
 		this.#host = host;
+	}
+
+	/** Whether messaging peers need a fresh listing (the async pass fetches it). */
+	#messagingPeersStale(): boolean {
+		return this.#host.messagingPeers !== undefined && Date.now() - this.#messagingPeersAt >= MESSAGING_PEERS_TTL_MS;
+	}
+
+	async #refreshMessagingPeers(signal?: AbortSignal): Promise<boolean> {
+		const list = this.#host.messagingPeers;
+		if (!list) return false;
+		try {
+			const peers = await list(signal);
+			if (signal?.aborted) return false;
+			this.#messagingPeers = peers;
+		} catch {
+			if (signal?.aborted) return false;
+			this.#messagingPeers = [];
+		}
+		this.#messagingPeersAt = Date.now();
+		return true;
+	}
+
+	warm(): void {
+		if (this.#messagingPeersStale()) void this.#refreshMessagingPeers();
+	}
+
+	async queryAsync(q: MentionQuery, signal: AbortSignal): Promise<MentionSourceResult | null> {
+		if (!this.#messagingPeersStale()) return null;
+		if (!(await this.#refreshMessagingPeers(signal))) return null;
+		return this.querySync(q);
 	}
 
 	querySync(q: MentionQuery): MentionSourceResult {
@@ -162,8 +240,11 @@ export class PeerMentions implements MentionPart {
 		const peers = mesh?.peers({ allProjects: explicit || trimmed !== "" }) ?? [];
 		const livePeers = explicit ? peers : peers.filter(peer => isLiveStatus(peer.status));
 
-		if (livePeers.length === 0) {
-			return { category: "chat", items: [], bestTier: MATCH_TIER.None, total: 0, available: false };
+		const messagingPeers = this.#messagingPeers;
+		const loading = this.#messagingPeersStale();
+		if (livePeers.length === 0 && messagingPeers.length === 0) {
+			// A stale peer listing still counts as available so the async pass runs.
+			return { category: "chat", items: [], bestTier: MATCH_TIER.None, total: 0, available: loading, loading };
 		}
 
 		const fuzzyQuery = trimmed ? new FuzzyQuery(trimmed) : undefined;
@@ -183,11 +264,24 @@ export class PeerMentions implements MentionPart {
 			});
 		}
 
+		// Messaging peers are live sessions in any project. A peer the mesh also lists stays as two
+		// rows (different targets); the mesh is off where messaging is on (`task.crossInstance`).
+		for (const peer of messagingPeers) {
+			const hit = scoreMatch(trimmed, fuzzyQuery, peer.name, `session ${peer.cwd}`, explicit);
+			if (!hit) continue;
+			rows.push({
+				item: buildMessagingPeerItem(peer, hit.tier),
+				distance: 1,
+				statusRank: statusOrder("idle"),
+				score: hit.score,
+			});
+		}
+
 		rows.sort(
 			(a, b) =>
 				a.item.tier - b.item.tier || a.distance - b.distance || a.statusRank - b.statusRank || a.score - b.score,
 		);
 
-		return rankedSourceResult("chat", rows, MAX_PEER_ITEMS, { available: true });
+		return rankedSourceResult("chat", rows, MAX_PEER_ITEMS, { available: true, ...(loading ? { loading } : {}) });
 	}
 }

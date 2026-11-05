@@ -18,6 +18,9 @@ import { errorMessage, logger } from "@oh-my-pi/pi-utils";
 import { feedback } from "../view-model/chrome/status-notice";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
+import type { HeldMessageView } from "../../messaging/service";
+import { peerDisplayText } from "../../messaging/names";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type {
 	CompactOptions,
 	ExtensionActions,
@@ -95,7 +98,7 @@ import { findNode } from "../../ui/node-tree";
 import { registerComposerShape } from "../../ui/styles/composer/shapes";
 import { getAvailableThemesWithPaths, getThemeByName, setTheme } from "../../ui/theme/service";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
-import { disambiguateDisplayLabels, sanitizeCarriageReturns } from "../../utils/render-utils";
+import { disambiguateDisplayLabels, previewLine, sanitizeCarriageReturns } from "../../utils/render-utils";
 import { type BlockedKind, type DialogKind, holdBlockedStatus } from "../../utils/run-status";
 import { setExtensionTerminalTitle, setSessionTerminalTitle } from "../../utils/title-generator";
 import {
@@ -1502,6 +1505,29 @@ export class ExtensionUiController {
 		return typeof result.value === "string" ? { kind: "answered", value: result.value } : { kind: "cancelled" };
 	}
 
+	async askCrossSessionApproval(
+		view: HeldMessageView,
+		signal: AbortSignal,
+		onPresented: () => void,
+	): Promise<"approve" | "deny" | undefined> {
+		if (signal.aborted) return undefined;
+		const preview = sanitizeText(sanitizeCarriageReturns(view.body))
+			.split("\n")
+			.slice(0, 12)
+			.map(line => previewLine(line, 512))
+			.join("\n");
+		const result = await this.showHookSelector(
+			`Message from another session: @${peerDisplayText(view.from.address)}\n------------\n${preview}\n------------`,
+			[{ label: "Approve" }, { label: "Deny" }],
+			{ signal },
+			{ onPresented, kind: "permission" },
+		);
+		if (signal.aborted) return undefined;
+		return result === "Approve" ? "approve" : result === "Deny" ? "deny" : undefined;
+	}
+
+	/**
+	 * Show a selector for hooks; it reports a `question` unless `extra.kind` says otherwise.
 	/** A dialog in the composer's place, the link browser closed first. */
 	#showEditorAreaDialog(view: () => JSXNode, options?: OverlayOptions): OverlayHandle {
 		this.ctx.closeLinkBrowser();
@@ -1513,7 +1539,7 @@ export class ExtensionUiController {
 		title: string,
 		options: ExtensionUISelectItem[],
 		dialogOptions?: InteractiveSelectorDialogOptions,
-		extra?: { slider?: HookSelectorSlider; kind?: DialogKind },
+		extra?: { slider?: HookSelectorSlider; kind?: DialogKind; onPresented?: () => void },
 	): Promise<string | undefined> {
 		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
 			const maxVisible = Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12));
@@ -1540,6 +1566,7 @@ export class ExtensionUiController {
 					}),
 				focusKind("picker", "list"),
 			);
+			extra?.onPresented?.();
 			return () => this.hideHookSelector();
 		});
 	}

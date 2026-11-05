@@ -149,6 +149,37 @@ class ReplayTestSession {
 }
 
 describe("ACP event mapper", () => {
+	it("shows another session's raw message as its own agent message and keeps local IRC off the stream", () => {
+		const incoming = (remote: boolean) =>
+			({
+				type: "irc_message",
+				message: {
+					role: "custom",
+					customType: "irc:incoming",
+					content: "escaped model text",
+					display: true,
+					timestamp: Date.now(),
+					details: { remote, from: "release notes", message: "Raw <text> for the editor", shortId: "1234abcd" },
+				},
+			}) as AgentSessionEvent;
+		const updates = mapAgentSessionEventToAcpSessionUpdates(incoming(true), "editor-id");
+		expect(updates).toEqual([
+			{
+				sessionId: "editor-id",
+				update: {
+					sessionUpdate: "agent_message_chunk",
+					content: {
+						type: "text",
+						text: "**Message from another session @release notes:** Raw <text> for the editor",
+					},
+					messageId: expect.any(String),
+				},
+			},
+		]);
+		for (const update of updates) expectAcpStructure(arkSessionNotification, update);
+		expect(mapAgentSessionEventToAcpSessionUpdates(incoming(false), "editor-id")).toEqual([]);
+	});
+
 	it("attaches a stable messageId to live assistant chunks", () => {
 		const message = makeAssistantMessage("chunk");
 		const id = "a80f1ff7-4f0a-4e6b-9f09-c94857b62a4a";
@@ -313,7 +344,7 @@ describe("ACP event mapper", () => {
 			);
 
 		const created = writeEnd({ resolvedPath: target, created: true });
-		expect(created.content?.filter(block => block.type === "diff")).toEqual([
+		expect(created.content?.filter(block => block.type === "diff") as unknown[]).toEqual([
 			{ type: "diff", path: target, oldText: null, newText: "export const x = 1;\n" },
 		]);
 		// The old text of an overwritten file is unknown: no all-new diff for it.
@@ -720,7 +751,7 @@ describe("ACP tool-call _meta", () => {
 		};
 		for (const event of [start("bash", "Run the tests"), progress, end("bash", {}, false)]) {
 			const notifications = mapAgentSessionEventToAcpSessionUpdates(event, "session-1");
-			expectAcpNotifications(notifications);
+			for (const update of notifications) expectAcpStructure(arkSessionNotification, update);
 			// Upstream's `_meta.intent` rides the start beside the tool name.
 			const intent = event.type === "tool_execution_start" ? { intent: "Run the tests" } : {};
 			expect(metaOf(notifications)).toEqual({ claudeCode: { toolName: "bash" }, ...intent });

@@ -52,6 +52,10 @@ interface PromptActionAutocompleteItem extends AutocompleteItem {
 	actionId: string;
 	execute: (prefix: string) => void;
 }
+export interface SessionMentionCandidate {
+	name: string;
+	cwd: string;
+}
 
 /** A slash command's argument at the caret: `/switch opu` → the `switch` command and `opu`. */
 interface SlashArgument {
@@ -109,6 +113,8 @@ interface PromptActionAutocompleteOptions {
 	/** Pre-configured unified mention engine (overrides default construction). */
 	unifiedMentions?: UnifiedMentionEngine;
 	emojiAutocomplete?: () => boolean;
+	/** Live top-level session addresses, listed as Chat rows in the unified `@` palette. */
+	sessionMentions?: (signal?: AbortSignal) => Promise<SessionMentionCandidate[]>;
 	keybindings: KeybindingsManager;
 	copyCurrentLine: () => void;
 	copyPrompt: () => void;
@@ -180,6 +186,7 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 			recentFiles?: () => readonly string[];
 			unifiedMentions?: UnifiedMentionEngine;
 		},
+		sessionMentions?: PromptActionAutocompleteOptions["sessionMentions"],
 	) {
 		this.#commands = commands;
 		this.#baseProvider = new CombinedAutocompleteProvider(commands, basePath, { commandUsage });
@@ -189,13 +196,14 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 		this.#actions = actions;
 		this.#unifiedMentions =
 			mentionOptions?.unifiedMentions ??
-			(mentionOptions?.mentionModels || mentionOptions?.secrets
+			(mentionOptions?.mentionModels || mentionOptions?.secrets || sessionMentions
 				? new UnifiedMentionEngine({
 						getBasePath: () => this.#internalUrlCaller().cwd ?? basePath,
 						getCurrentSessionId: () => this.#internalUrlCaller().sessionId,
-						models: mentionOptions.mentionModels,
-						secrets: mentionOptions.secrets,
-						recentFiles: mentionOptions.recentFiles,
+						models: mentionOptions?.mentionModels,
+						secrets: mentionOptions?.secrets,
+						recentFiles: mentionOptions?.recentFiles,
+						messagingPeers: sessionMentions,
 					})
 				: undefined);
 	}
@@ -547,5 +555,6 @@ export function createPromptActionAutocompleteProvider(
 					unifiedMentions: options.unifiedMentions,
 				}
 			: undefined,
+		options.sessionMentions,
 	);
 }

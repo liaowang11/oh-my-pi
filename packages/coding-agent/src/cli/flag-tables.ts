@@ -40,6 +40,8 @@ export interface OptionalFlagConfig {
 /** Plain string flags and the `Args` field each sets. */
 const STRING_FIELDS = {
 	"--cwd": "cwd",
+	/** Cross-session messaging name to claim at startup (fork). */
+	"--name": "name",
 	"--fork": "fork",
 	"--provider": "provider",
 	"--model": "model",
@@ -114,6 +116,8 @@ const BOOLEAN_FIELDS = {
 	"--no-rules": "noRules",
 	"--no-context-files": "noContextFiles",
 	"--no-title": "noTitle",
+	/** Enable cross-session messaging for this session (fork). */
+	"--cross-session": "crossSession",
 	/** RPC modes only: run extensions without a UI; `rpc-ui` tool UI remains enabled. */
 	"--no-ui": "noUi",
 	"--auto-approve": "autoApprove",
