@@ -1,10 +1,13 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { EditStore } from "@oh-my-pi/pi-natives";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
 import { extractFileMentions, generateFileMentionMessages } from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
+import * as pathUtils from "@oh-my-pi/pi-coding-agent/tools/path-utils";
+import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import { createPromptActionAutocompleteProvider } from "@oh-my-pi/pi-coding-agent/autocomplete/prompt-actions";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
@@ -26,6 +29,7 @@ afterEach(async () => {
 	restoreEnvValue("OMP_PROFILE", originalOmpProfile);
 	restoreEnvValue("PI_PROFILE", originalPiProfile);
 	__resetDirsFromEnvForTests();
+	vi.restoreAllMocks();
 	for (const dir of tempDirs.splice(0, tempDirs.length)) {
 		await removeWithRetries(dir);
 	}
@@ -69,8 +73,69 @@ async function mentionedFiles(
 	if (message?.role !== "fileMention") throw new Error("expected file mention message");
 	return message.files;
 }
+describe("quoted session mention identity", () => {
+	test.each(['release "draft"', "release \\draft", 'release \\"draft"', "release notes"])(
+		"round-trips autocomplete through the shared extractor for %s",
+		async name => {
+			const provider = createPromptActionAutocompleteProvider({
+				commands: [],
+				basePath: "/project",
+				sessionMentions: async () => [{ name, cwd: "/other" }],
+				keybindings: KeybindingsManager.inMemory(),
+				copyCurrentLine: () => {},
+				copyPrompt: () => {},
+				undo: () => {},
+				moveCursorToMessageEnd: () => {},
+				moveCursorToMessageStart: () => {},
+				moveCursorToLineStart: () => {},
+				moveCursorToLineEnd: () => {},
+			});
+			const line = "@chat:";
+			const snapshot = await provider.getMentionSuggestions([line], 0, line.length);
+			const item = snapshot?.items.find(item => item.category === "chat" && item.label === name);
+			if (!snapshot || !item) throw new Error("expected session mention suggestion");
+			const completion = provider.applyMentionCompletion([line], 0, line.length, item, snapshot.prefix);
+			expect(extractFileMentions(completion.lines.join("\n"))).toEqual([name]);
+		},
+	);
+
+	test("allows a trailing backslash in a single-quoted name", () => {
+		expect(extractFileMentions(String.raw`@'release notes\'`)).toEqual([String.raw`release notes` + "\\"]);
+	});
+
+	test("preserves unknown escapes, single quotes, punctuation, boundaries and deduplication", () => {
+		expect(extractFileMentions(String.raw`@"C:\tmp\file.txt" @'C:\tmp\file.txt'`)).toEqual([
+			String.raw`C:\tmp\file.txt`,
+		]);
+		expect(
+			extractFileMentions(String.raw`@"release \"draft\"!" @"release \"draft\"!" user@example.com (@plain).`),
+		).toEqual(['release "draft"!', "plain"]);
+	});
+});
 
 describe("generateFileMentionMessages path resolution", () => {
+	test("passes a raw quoted UNC path intact to file resolution and reads its attachment", async () => {
+		const cwd = await createTempDir();
+		const fixture = path.join(cwd, "my file.txt");
+		await Bun.write(fixture, "network attachment contents");
+		const unc = String.raw`\\server\share\my file.txt`;
+		expect(extractFileMentions(String.raw`@"\\server\share\my file.txt"`)).toEqual([unc]);
+		const resolveReadPath = pathUtils.resolveReadPath;
+		// Use a real local file for the share so this test needs no external SMB server.
+		vi.spyOn(pathUtils, "resolveReadPath").mockImplementation(async (filePath, base) =>
+			filePath === unc ? fixture : resolveReadPath(filePath, base),
+		);
+		const mentions = extractFileMentions(String.raw`@"\\server\share\my file.txt"`);
+		const messages = await generateFileMentionMessages(mentions, cwd);
+		expect(messages).toHaveLength(1);
+		const message = messages[0];
+		if (message?.role !== "fileMention") throw new Error("expected UNC file mention attachment");
+		expect(message.files[0]).toMatchObject({
+			path: unc,
+			content: expect.stringContaining("network attachment contents"),
+		});
+	});
+
 	test("reads exact matches, lists directories and leaves unresolved mentions as prose", async () => {
 		const cwd = await createTempDir();
 		await Bun.write(path.join(cwd, "src", "config.ts"), "export const x = 1;");

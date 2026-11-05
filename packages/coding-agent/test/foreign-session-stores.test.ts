@@ -58,7 +58,7 @@ const assistantOf = (manager: SessionManager) => {
 	return entry.message;
 };
 
-async function createClaudeFixture() {
+async function createClaudeFixture(customTitle = "Imported Claude") {
 	const cwd = path.join(tempRoot, "project-with-hyphen");
 	const id = "11111111-1111-4111-8111-111111111111";
 	await writeJsonl(path.join(claudeRoot, "history.jsonl"), [
@@ -92,7 +92,7 @@ async function createClaudeFixture() {
 			],
 			{ uuid: "claude-result", parentUuid: "claude-assistant", timestamp: "2026-01-01T00:00:02.000Z" },
 		),
-		{ type: "custom-title", customTitle: "Imported Claude", timestamp: "2026-01-01T00:00:03.000Z" },
+		{ type: "custom-title", customTitle, timestamp: "2026-01-01T00:00:03.000Z" },
 	]);
 	const store = new ClaudeSessionStore(claudeRoot);
 	const info = (await store.list())[0];
@@ -167,6 +167,17 @@ describe("ClaudeSessionStore", () => {
 		const manager = await store.load(listed);
 		expect(manager.getSessionName()).toBe("Renamed session");
 		expect(manager.titleSource).toBe("user");
+	});
+
+	it("imports a legacy reserved custom title without requiring messaging", async () => {
+		const { info, store } = await createClaudeFixture("all");
+		const manager = await store.load(info);
+		expect(manager.getSessionName()).toBe("all");
+		expect(manager.titleSource).toBe("user");
+		expect(buildSessionContext(manager.getEntries()).messages[0]).toMatchObject({
+			role: "user",
+			content: "First prompt",
+		});
 	});
 
 	it("resolves a listed session's cwd from the history index, the transcript, then the encoded directory", async () => {
