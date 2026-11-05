@@ -55,6 +55,7 @@ function createRuntime() {
 		_customEntries: [] as Array<{ customType: string; data: unknown }>,
 		_movedTo: undefined as string | undefined,
 		_sessionName: undefined as string | undefined,
+		getSessionName: () => fakeSessionManager._sessionName,
 		getSessionId: () => "fake-session-id",
 		getSessionFile: () => fakeSessionManager._sessionFile,
 		getBranch: () => [],

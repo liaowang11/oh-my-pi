@@ -1,5 +1,5 @@
 /**
- * Prompt completion reporting for RPC mode.
+ * Prompt completion attribution shared by RPC and print mode.
  *
  * Every accepted `prompt`/`abort_and_prompt` that is not answered synchronously
  * with `data.agentInvoked: false` gets exactly one `prompt_result` frame, emitted
@@ -12,6 +12,8 @@
  * follow-up stays queued. A prompt whose message went onto the steer/follow-up
  * queue reports at the first yield after its own message left the queue, and
  * `aborted` once a host queue edit takes that message back.
+ * Print hosts omit wire output and capture the attributed assistant through
+ * the synchronous completion callback, before unrelated message turns can finish.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -32,6 +34,7 @@ export interface RpcPromptTicket {
 interface RunOutcome {
 	status: RpcPromptStatus;
 	error?: RpcPromptError;
+	assistantMessage?: AssistantMessage;
 }
 
 interface OpenPrompt {
@@ -51,6 +54,7 @@ interface OpenPrompt {
 	ownRunStarted: boolean;
 	/** The cost gate's latest refusal at acceptance; a newer one refused this prompt before dispatch. */
 	refusalAtBegin: CostCapRefusal | undefined;
+	onComplete?: (message: AssistantMessage | undefined) => void;
 }
 
 /**
@@ -75,13 +79,14 @@ export class RpcPromptResults {
 	#agentStarts = 0;
 	#open = new Map<RpcPromptTicket, OpenPrompt>();
 	readonly #session: SessionSettleState;
-	readonly #output: (frame: RpcPromptResultFrame) => void;
+	readonly #output: ((frame: RpcPromptResultFrame) => void) | undefined;
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
 	readonly #costCapRefusal: (() => CostCapRefusal | undefined) | undefined;
 	readonly #isQueued: ((message: AgentMessage) => boolean) | undefined;
 	readonly #sessionSettled: (() => boolean) | undefined;
 	readonly #settledWithoutRun: (() => void) | undefined;
 	#refusalAtRunStart: CostCapRefusal | undefined;
+	readonly #queueDrained: (() => boolean) | undefined;
 
 	/**
 	 * @param session read for queue state and, at report time, the `sessionSettled` predicate.
@@ -94,16 +99,18 @@ export class RpcPromptResults {
 	 * @param hooks.settledWithoutRun a prompt reported without starting a run (refused, aborted before
 	 *   dispatch, completed locally, failed, or its queued message taken back): no `agent_end` follows,
 	 *   so the host re-checks session settlement here.
+	 * @param hooks.queueDrained overrides RPC's displayable queue count for print's raw-queue attribution.
 	 */
 	constructor(
 		session: SessionSettleState,
-		output: (frame: RpcPromptResultFrame) => void,
+		output?: (frame: RpcPromptResultFrame) => void,
 		scheduledTurn?: RpcScheduledTurnProbe,
 		hooks?: {
 			costCapRefusal?: () => CostCapRefusal | undefined;
 			isQueued?: (message: AgentMessage) => boolean;
 			sessionSettled?: () => boolean;
 			settledWithoutRun?: () => void;
+			queueDrained?: () => boolean;
 		},
 	) {
 		this.#session = session;
@@ -113,18 +120,28 @@ export class RpcPromptResults {
 		this.#isQueued = hooks?.isQueued;
 		this.#sessionSettled = hooks?.sessionSettled;
 		this.#settledWithoutRun = hooks?.settledWithoutRun;
+		this.#queueDrained = hooks?.queueDrained;
 	}
 
-	/** Open a ticket before the prompt starts any work. Close it with exactly one report or {@link discard}. */
-	begin(id: string | undefined): RpcPromptTicket {
+	/** Open a ticket before prompt preparation; completion captures its attributed assistant synchronously. */
+	begin(id: string | undefined, onComplete?: (message: AssistantMessage | undefined) => void): RpcPromptTicket {
 		const ticket: RpcPromptTicket = { id };
 		this.#open.set(ticket, {
 			startsAtBegin: this.#agentStarts,
 			refusalAtBegin: this.#costCapRefusal?.(),
 			waiting: false,
 			ownRunStarted: false,
+			onComplete,
 		});
 		return ticket;
+	}
+
+	/** Start attribution at admission, discarding unrelated runs during prompt preparation. */
+	admit(ticket: RpcPromptTicket): void {
+		const open = this.#open.get(ticket);
+		if (!open) return;
+		open.startsAtBegin = this.#agentStarts;
+		open.ownOutcome = undefined;
 	}
 
 	/** Drop a ticket whose command was rejected before it was accepted (no `prompt_result` is owed). */
@@ -240,7 +257,7 @@ export class RpcPromptResults {
 		// A request the cost gate refused during this run is its outcome, whatever message ended it.
 		const outcome = this.#costCapOutcome(this.#refusalAtRunStart) ?? runOutcome(event.messages);
 		// A joined prompt with no message of its own on a queue waits until no steer/follow-up stays queued.
-		const queueDrained = this.#session.queuedMessageCount === 0;
+		const queueDrained = this.#queueDrained?.() ?? this.#session.queuedMessageCount === 0;
 		for (const [ticket, open] of this.#open) {
 			if (this.#ownsYield(open)) {
 				if (open.waiting) this.#report(ticket, true, outcome);
@@ -271,7 +288,11 @@ export class RpcPromptResults {
 	}
 
 	#report(ticket: RpcPromptTicket, agentInvoked: boolean, outcome: RunOutcome): void {
-		if (!this.#open.delete(ticket)) return;
+		const open = this.#open.get(ticket);
+		if (!open || !this.#open.delete(ticket)) return;
+		open.onComplete?.(outcome.assistantMessage);
+		const output = this.#output;
+		if (!output) return;
 		// A prompt command's response is written after the handler's remaining
 		// microtasks; deferring to the next macrotask keeps every prompt_result
 		// behind the response for the same id and lets queue drains land before
@@ -285,7 +306,7 @@ export class RpcPromptResults {
 				sessionSettled: this.#sessionSettled?.() ?? isSessionSettled(this.#session, this.#scheduledTurn),
 			};
 			if (outcome.error) frame.error = outcome.error;
-			this.#output(frame);
+			output(frame);
 		});
 	}
 }
@@ -299,9 +320,11 @@ function runOutcome(messages: readonly AgentMessage[]): RunOutcome {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (message.role !== "assistant") continue;
-		if (message.stopReason === "error") return { status: "error", error: promptError(message) };
-		if (message.stopReason === "aborted") return { status: "aborted" };
-		return { status: "completed" };
+		if (message.stopReason === "error") {
+			return { status: "error", error: promptError(message), assistantMessage: message };
+		}
+		if (message.stopReason === "aborted") return { status: "aborted", assistantMessage: message };
+		return { status: "completed", assistantMessage: message };
 	}
 	return { status: "completed" };
 }
@@ -443,7 +466,12 @@ export function watchAndReportPromptResult(input: {
 	extensionUserMessageTracker: RpcExtensionUserMessageTracker;
 }): Promise<void> {
 	const admitted = Promise.withResolvers<void>();
-	const trackedPrompt = input.extensionUserMessageTracker.watchPrompt(() => input.startPrompt(admitted.resolve));
+	const trackedPrompt = input.extensionUserMessageTracker.watchPrompt(() =>
+		input.startPrompt(() => {
+			input.results.admit(input.ticket);
+			admitted.resolve();
+		}),
+	);
 	reportPromptResult({
 		ticket: input.ticket,
 		prompt: trackedPrompt.prompt,
