@@ -9,6 +9,7 @@ import { AUTO_THINKING } from "../../thinking/levels";
 import { subsequenceMatch } from "../tokens";
 import { arbitrateMentions, type ArbitratedMentions } from "./arbiter";
 import { parseMentionQuery } from "./parse";
+import type { PeersMentionHost } from "./sources/agents";
 import { ChatMentionSource } from "./sources/chat";
 import { FilesMentionSource } from "./sources/files";
 import { GitMentionSource } from "./sources/git";
@@ -45,6 +46,8 @@ export interface UnifiedMentionEngineOptions {
 	readonly models?: ModelsMentionHost;
 	readonly secrets?: SecretsMentionHost;
 	readonly recentFiles?: () => readonly string[];
+	/** Cross-session messaging peers listed as Chat rows (fork). */
+	readonly messagingPeers?: PeersMentionHost["messagingPeers"];
 	/** Custom sources for testing; overrides default built-in sources when supplied. */
 	readonly sources?: readonly MentionSource[];
 }
@@ -92,6 +95,7 @@ export class UnifiedMentionEngine {
 		const chatSource = new ChatMentionSource({
 			getCwd: options.getBasePath,
 			getCurrentSessionId: options.getCurrentSessionId,
+			messagingPeers: options.messagingPeers,
 		});
 		const gitSource = new GitMentionSource(options.getBasePath, gitRefs);
 		const sources: MentionSource[] = [filesSource];

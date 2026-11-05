@@ -40,6 +40,7 @@ import friendlyPersonality from "./prompts/system/personalities/friendly.md" wit
 import pragmaticPersonality from "./prompts/system/personalities/pragmatic.md" with { type: "text" };
 import projectPromptTemplate from "./prompts/system/project-prompt.md" with { type: "text" };
 import systemPromptTemplate from "./prompts/system/system-prompt.md" with { type: "text" };
+import otherSessionsTemplate from "./prompts/system/other-sessions.md" with { type: "text" };
 import userAppendPromptTemplate from "./prompts/system/user-append.md" with { type: "text" };
 import type { SystemPromptSource, SystemPromptSources } from "./session/context-usage";
 import type { ActiveRepoContext } from "./modes/view-model/status-line/host";
@@ -515,6 +516,10 @@ export function projectSystemPromptToolMetadata(
 }
 
 export interface BuildSystemPromptOptions {
+	/** Include messaging guidance only for a session with a bound inbox. */
+	messagingEnabled?: boolean;
+	messagingSendAllowed?: boolean;
+	messagingListAllowed?: boolean;
 	/** Custom system prompt (replaces default). */
 	customPrompt?: string;
 	/** Already-loaded custom system prompt text; bypasses path resolution. */
@@ -1142,6 +1147,8 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		inlineToolDescriptors,
 		toolListMode,
 		toolRefs,
+		messagingSendAllowed: options.messagingSendAllowed !== false,
+		messagingListAllowed: options.messagingListAllowed !== false,
 		environment,
 		contextFiles: promptContextFiles,
 		agentsMdSearch: { files: agentsMdFiles },
@@ -1218,6 +1225,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	}
 	const systemPrompt = [rendered.text];
 	const sources = trackedSources(rendered, 0, sourceIdentities);
+	if (options.messagingEnabled) systemPrompt.push(prompt.render(otherSessionsTemplate, data).trim());
 	for (const prelude of evalPreludes) {
 		const guidance = prelude.guidance?.trim();
 		if (guidance) systemPrompt.push(guidance);

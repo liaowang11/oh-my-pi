@@ -19,6 +19,7 @@ import * as exportTtsrSettings from "../export/ttsr-settings";
 import * as editSettings from "../edit/settings";
 import * as toolsSettings from "../tools/settings";
 import * as sshSettings from "../ssh/settings";
+import * as messagingSettings from "../messaging/settings";
 import * as lspSettings from "../lsp/settings";
 import * as execSettings from "../exec/settings";
 import * as evalSettings from "../eval/settings";
@@ -66,6 +67,7 @@ const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
 	editSettings,
 	toolsSettings,
 	sshSettings,
+	messagingSettings,
 	lspSettings,
 	execSettings,
 	evalSettings,

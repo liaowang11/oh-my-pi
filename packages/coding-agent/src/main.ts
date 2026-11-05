@@ -98,6 +98,7 @@ import {
 } from "./extensibility/plugins/marketplace-auto-update";
 import type { MCPManager } from "./mcp";
 import { cfgMcpAllowedServers } from "./mcp/settings";
+import { cfgMessagingEnabled } from "./messaging/settings";
 import type { InteractiveMode } from "./modes/interactive-mode";
 import { offerForeignConfigMigration, pendingForeignConfigMigration } from "./modes/foreign-config-migration";
 import { formatSessionContinuationNotice } from "./modes/persistence-failure";
@@ -163,6 +164,7 @@ import {
 import { CliUsageError } from "./cli/usage-error";
 import type * as GcAutoCompress from "./cli/gc-auto-compress";
 import { cfgGcAutoCompress } from "./cli/gc-settings";
+import { isReservedAddress, RESERVED_SESSION_NAME_ERROR } from "./messaging/names";
 import { cfgGoalEnabled } from "./goals/settings";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "./plan-mode/settings";
 
@@ -523,6 +525,7 @@ interface AcpSessionHandle {
 	session: AgentSession;
 	setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 	eventBus: EventBus;
+	name?: string;
 }
 
 type AcpSessionFactory = (cwd: string, options?: { interactivePrompts?: boolean }) => Promise<AcpSessionHandle>;
@@ -540,7 +543,15 @@ export interface AcpSessionFactoryOptions {
 	modelRegistry: ModelRegistry;
 	parsedArgs: Pick<
 		Args,
-		"apiKey" | "trustedExtensions" | "tools" | "invalidFlagValues" | "model" | "models" | "thinking"
+		| "apiKey"
+		| "trustedExtensions"
+		| "tools"
+		| "invalidFlagValues"
+		| "model"
+		| "models"
+		| "thinking"
+		| "crossSession"
+		| "name"
 	>;
 	rawArgs: string[];
 	createSession: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>;
@@ -616,6 +627,7 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			startupSessionModelPreset(nextSettings, undefined, args.baseOptions.modelPreset),
 		);
 		const hydrateStartupModelCaches = args.modelRegistry.createStartupModelCacheHydrator();
+		if (args.parsedArgs.crossSession) cfgMessagingEnabled.override(nextSettings, true);
 		const nextOptions = { ...args.baseOptions, hydrateStartupModelCaches };
 		if (args.parsedArgs.models === undefined) {
 			const scope = await resolveScopedModels(
@@ -693,7 +705,7 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			await rebuildScopedModels(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
 			rebuildScopedModelsInBackground(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
 		}
-		return { session: nextSession, setToolUIContext, eventBus };
+		return { session: nextSession, setToolUIContext, eventBus, name: args.parsedArgs.name };
 	};
 }
 
@@ -739,6 +751,7 @@ async function runInteractiveMode(
 	startupRestore?: () => Promise<RestoreOutcome>,
 	modelFallbackMessage?: string,
 	initialAudios?: AudioContent[],
+	startupName?: string,
 ): Promise<void> {
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
@@ -828,6 +841,7 @@ async function runInteractiveMode(
 					foreignConfigTools.length === 0 &&
 					!(offersStartupWorktree && mode.mayAskForStartupWorktree()) &&
 					(startupGoal !== undefined || initialMessage !== undefined || initialMessages.length > 0),
+				name: startupName,
 			}),
 		);
 
@@ -1820,6 +1834,12 @@ export async function runRootCommand(
 	rawArgs: string[],
 	deps: RunRootCommandDependencies = {},
 ): Promise<void> {
+	if (parsedArgs.name !== undefined && isReservedAddress(parsedArgs.name.trim())) {
+		throw new CliUsageError(RESERVED_SESSION_NAME_ERROR);
+	}
+	// A child omp process must never inherit another session's script credentials.
+	delete process.env.OMP_MESSAGING_SOCKET;
+	delete process.env.OMP_MESSAGING_TOKEN;
 	logger.startTiming();
 	startStartupWatchdog();
 	try {
@@ -1942,6 +1962,7 @@ export async function runRootCommand(
 		// Runtime overrides (not persisted). `--auto-approve`/`--yolo` without `--approval-mode` sets yolo so
 		// setup-time checks see it too.
 		const approvalMode = parsedArgs.approvalMode || (parsedArgs.autoApprove ? "yolo" : undefined);
+		if (parsedArgs.crossSession) cfgMessagingEnabled.override(settingsInstance, true);
 		if (approvalMode) cfgToolsApprovalMode.override(settingsInstance, approvalMode);
 		if (parsedArgs.warnCost !== undefined) cfgSessionWarnCost.override(settingsInstance, parsedArgs.warnCost);
 		if (parsedArgs.maxCost !== undefined) cfgSessionMaxCost.override(settingsInstance, parsedArgs.maxCost);
@@ -2705,6 +2726,7 @@ export async function runRootCommand(
 				subagentEventBus,
 				mcpManager,
 				input: rpcInput,
+				name: parsedArgs.name,
 			});
 		} else if (isInteractive) {
 			const versionCheckPromise = checkForNewVersion(VERSION).catch(() => undefined);
@@ -2756,6 +2778,7 @@ export async function runRootCommand(
 						: undefined,
 					modelFallbackMessage,
 					initialAudios,
+					parsedArgs.name,
 				);
 			} finally {
 				startupLease?.dispose();
@@ -2778,6 +2801,7 @@ export async function runRootCommand(
 				deadline: sessionOptions.deadline,
 				outputSchema: sessionOptions.outputSchema,
 				outputSchemaMode: sessionOptions.outputSchemaMode,
+				name: parsedArgs.name,
 			});
 			if ($env.PI_TIMING) logger.printTimings("print batch complete, including prompts");
 			await disposeSessionQuietly(session);
