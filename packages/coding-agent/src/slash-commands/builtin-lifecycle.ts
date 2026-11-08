@@ -777,6 +777,22 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Run a full background agent on tangential work",
 		inlineHint: "<work>",
 		allowArgs: true,
+		// Prompt attachments do not reach builtin commands over ACP, so the clone gets text only.
+		handleAcp: async (command, runtime) => {
+			// Loaded on use: it imports the SDK, which imports this registry back.
+			const { dispatchBackgroundTan } = await import("../session/background-tan");
+			const result = await dispatchBackgroundTan(command.args, {
+				session: runtime.session,
+				sessionManager: runtime.sessionManager,
+				settings: runtime.settings,
+				mcpManager: runtime.mcpManager,
+			});
+			if (result.status !== "dispatched") return usage(result.message, runtime);
+			await runtime.output(
+				`Dispatched background tan ${result.jobId}. Its report comes back as a new turn when it finishes.`,
+			);
+			return commandConsumed();
+		},
 		handleTui: wholeDraftHandler((ctx, work, images) => ctx.handleTanCommand(work, images)),
 	},
 	{
