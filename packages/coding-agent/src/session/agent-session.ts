@@ -3084,7 +3084,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const first = delivered[0];
 				if (!first) return;
 				const messages = this.#withPreludeGuide(delivered);
-				if (this.#clientBridge?.deferAgentInitiatedTurns) {
+				if (this.#clientBridge?.deferAgentInitiatedTurns && !this.#clientBridge.streamsAgentInitiatedTurns) {
 					this.#recordWithoutTurn(messages);
 					return;
 				}
