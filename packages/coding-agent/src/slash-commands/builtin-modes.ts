@@ -40,7 +40,8 @@ import {
 } from "../config/model-presets";
 import { isGoalInterviewActive } from "../goals/mode";
 import { describeLoopCondition } from "../modes/loop-condition";
-import { describeLoopLimitRuntime } from "../modes/loop-limit";
+import { describeLoopLimitRuntime, parseLoopArgs } from "../modes/loop-limit";
+import { cfgLoopMode } from "../modes/settings";
 import type { InteractiveModeContext } from "../modes/types";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
@@ -721,6 +722,29 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		acpInputHint: "[off] [count|duration] [--while|--until '<cmd>'] [prompt]",
 		hostFeature: "loop",
 		allowArgs: true,
+		handleAcp: async (command, runtime) => {
+			const loop = runtime.loop;
+			if (!loop) return usage("Loop mode is not available in this mode.", runtime);
+			if (loop.disable()) {
+				await runtime.output("Loop mode disabled.");
+				return commandConsumed();
+			}
+			if (command.args.trim().toLowerCase() === "off") {
+				await runtime.output("Loop mode is off.");
+				return commandConsumed();
+			}
+			const parsed = parseLoopArgs(command.args);
+			if (typeof parsed === "string") return usage(parsed, runtime);
+			// ACP has no way to start a new session between iterations.
+			if (cfgLoopMode.get(runtime.settings) === "reset") {
+				return usage('loop.mode "reset" is unavailable over ACP; set it to "prompt" or "compact".', runtime);
+			}
+			loop.enable(parsed.limit, parsed.condition);
+			await runtime.output(loop.describeEnabled(parsed.limit, Boolean(parsed.prompt), "Cancelling the turn"));
+			// The inline prompt runs as the first iteration and becomes the loop prompt.
+			if (parsed.prompt) return { prompt: parsed.prompt };
+			return commandConsumed();
+		},
 		getTuiAutocompleteDescription: runtime => {
 			if (!runtime.ctx.loopModeEnabled) return "Loop: off";
 			if (runtime.ctx.loopModePaused) return "Loop: paused";
