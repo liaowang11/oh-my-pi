@@ -54,6 +54,12 @@ export interface ClientBridge {
 	readonly capabilities: ClientBridgeCapabilities;
 	/** ACP v1 clients cannot show server-initiated turns as busy after prompt response. */
 	readonly deferAgentInitiatedTurns?: boolean;
+	/**
+	 * The client is shown turns the agent starts on its own (the fork's ACP
+	 * lifetime relay streams them), so idle wakeups — late background results,
+	 * cron fires — may start a turn even while `deferAgentInitiatedTurns` holds.
+	 */
+	readonly streamsAgentInitiatedTurns?: boolean;
 	/** Whether this tool call start was delivered to the ACP client in the current turn. */
 	isToolCallPublished?(
 		toolCallId: string,
