@@ -20,6 +20,7 @@ import {
 	parseCompactArgs,
 	type ShakeMode,
 } from "../session/compaction";
+import { dispatchBackgroundTan } from "../session/background-tan";
 import { isInterruptReason, USER_INTERRUPT_LABEL } from "../session/messages";
 import { compactionLabel } from "../session/compaction/labels";
 import { completedCompactionMethod } from "../session/compaction/presentation";
@@ -696,6 +697,20 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Run a full background agent on tangential work",
 		inlineHint: "<work>",
 		allowArgs: true,
+		// Prompt attachments do not reach builtin commands over ACP, so the clone gets text only.
+		handleAcp: async (command, runtime) => {
+			const result = await dispatchBackgroundTan(command.args, {
+				session: runtime.session,
+				sessionManager: runtime.sessionManager,
+				settings: runtime.settings,
+				mcpManager: runtime.mcpManager,
+			});
+			if (result.status !== "dispatched") return usage(result.message, runtime);
+			await runtime.output(
+				`Dispatched background tan ${result.jobId}. Its report comes back as a new turn when it finishes.`,
+			);
+			return commandConsumed();
+		},
 		handleTui: wholeDraftHandler((ctx, work, images) => ctx.handleTanCommand(work, images)),
 	},
 	{
