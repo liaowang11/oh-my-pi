@@ -1,6 +1,7 @@
 import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import type { Settings } from "../config/settings";
 import type { SlashCommandIconName } from "../modes/view-model/theme/symbols";
+import type { LoopModeState } from "../modes/loop-mode";
 import type { InteractiveModeContext, SubmittedUserInput } from "../modes/types";
 import type { ShowStatusOptions } from "../modes/view-model/chrome/status-notice";
 import type { ConversationPosition } from "../modes/utils/conversation-position";
@@ -103,6 +104,8 @@ export interface SlashCommandRuntime {
 	) => Promise<"connected" | "connecting" | "disconnected" | undefined>;
 	/** The host's live MCP manager (ACP keeps one for client-declared servers that live in no config file). */
 	mcpManager?: MCPManager | undefined;
+	/** The session's `/loop` state; provided only by the ACP host, which runs the iterations. */
+	loop?: LoopModeState;
 	/** ACP host mode switch; absent from the RPC text-command host. */
 	setAcpMode?: (modeId: "default" | "plan" | "vibe") => Promise<void>;
 	notifyTitleChanged?: () => Promise<void> | void;

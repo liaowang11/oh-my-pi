@@ -274,18 +274,9 @@ import { SessionFocusController } from "./controllers/session-focus-controller";
 import { SSHCommandController } from "./controllers/ssh-command-controller";
 import { TanCommandController } from "./controllers/tan-command-controller";
 import { TodoCommandController } from "./controllers/todo-command-controller";
-import { describeLoopCondition, evaluateLoopCondition, type LoopConditionVerdict } from "./loop-condition";
-import {
-	consumeLoopLimitIteration,
-	createLoopLimitRuntime,
-	describeLoopLimit,
-	describeLoopLimitRuntime,
-	isLoopDurationExpired,
-	isLoopLimitExhausted,
-	parseLoopArgs,
-	type LoopLimitConfig,
-} from "./loop-limit";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
+import { isLoopDurationExpired, isLoopLimitExhausted, parseLoopArgs, type LoopLimitConfig } from "./loop-limit";
+import { LoopModeState } from "./loop-mode";
 import { OAuthManualInputManager } from "./oauth-manual-input";
 import { formatPersistenceNotice } from "./persistence-failure";
 import { hintUsage } from "../utils/usage-counter";
@@ -863,11 +854,37 @@ export class InteractiveMode implements InteractiveModeContext {
 	goalModePaused = false;
 	vibeModeEnabled = false;
 	planModePlanFilePath: string | undefined = undefined;
-	loopModeEnabled = false;
-	loopModePaused = false;
-	loopPrompt: string | undefined = undefined;
-	loopLimit: LoopLimitRuntime | undefined = undefined;
-	loopCondition: LoopConditionConfig | undefined = undefined;
+	readonly #loop = new LoopModeState();
+	get loopModeEnabled(): boolean {
+		return this.#loop.enabled;
+	}
+	set loopModeEnabled(value: boolean) {
+		this.#loop.enabled = value;
+	}
+	get loopModePaused(): boolean {
+		return this.#loop.paused;
+	}
+	set loopModePaused(value: boolean) {
+		this.#loop.paused = value;
+	}
+	get loopPrompt(): string | undefined {
+		return this.#loop.prompt;
+	}
+	set loopPrompt(value: string | undefined) {
+		this.#loop.prompt = value;
+	}
+	get loopLimit(): LoopLimitRuntime | undefined {
+		return this.#loop.limit;
+	}
+	set loopLimit(value: LoopLimitRuntime | undefined) {
+		this.#loop.limit = value;
+	}
+	get loopCondition(): LoopConditionConfig | undefined {
+		return this.#loop.condition;
+	}
+	set loopCondition(value: LoopConditionConfig | undefined) {
+		this.#loop.condition = value;
+	}
 	/** Last state reported through `mode_changed`; starts inactive so a restored session's modes are reported too. */
 	#reportedModeState: SessionModeState = {
 		plan: { status: "inactive" },
@@ -887,8 +904,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		getState: () => this.#getSessionModeState(),
 		set: request => this.#setSessionMode(request),
 	};
-	/** Aborts the in-flight `--while` / `--until` evaluation so its child process cannot outlive the loop. */
-	#loopConditionAbort: AbortController | undefined;
+	/**
+	 * Aborts the in-flight `--while` / `--until` evaluation. Esc between
+	 * iterations lands while the condition command is still running, and
+	 * `#cancelLoopAutoSubmit` only clears the pending timer — without this the
+	 * child process would outlive the loop it was gating.
+	 */
 	#loopAutoSubmitTimer: NodeJS.Timeout | undefined;
 	#pendingLoopIterations = 0;
 	#todoAutoClearTimer: NodeJS.Timeout | undefined;
@@ -3120,24 +3141,70 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async #loopIteration(action: "prompt" | "compact" | "reset", prompt: string): Promise<void> {
 		if (!this.loopModeEnabled || this.loopPrompt !== prompt || !this.onInputCallback) return;
-		const defer = (): void => this.#deferLoopAutoSubmit(() => void this.#runLoopIteration(action, prompt));
-		// A reset must not run alongside vibe mode, including its in-flight entry.
-		const vibeBlocksReset = (): boolean =>
-			action === "reset" && (this.vibeModeEnabled || this.#vibeModeEntry !== undefined);
-		const vibeResetMessage = "Exit vibe mode before using reset loops. Loop mode disabled.";
-		if (this.#isAutoSubmitBlocked()) return defer();
-		if (vibeBlocksReset()) return this.disableLoopMode(vibeResetMessage);
-		// An exhausted budget ends the loop before the condition command runs one last time for nothing.
-		if (isLoopLimitExhausted(this.loopLimit)) return this.disableLoopMode("Loop limit reached. Loop mode disabled.");
-		// A draft holds the iteration but never outlives the budget.
-		if (this.#composerHasDraft()) return defer();
-		// The gate precedes the budget consume (a halt never burns an iteration) and follows the blocked check.
-		if (this.loopCondition && !(await this.#passesLoopCondition(prompt))) return;
-		// The gate awaited a child process: a turn or /vibe may have started meanwhile.
-		if (this.#isLoopIterationBlocked()) return defer();
-		if (vibeBlocksReset()) return this.disableLoopMode(vibeResetMessage);
+		if (this.#isAutoSubmitBlocked()) {
+			this.#deferLoopAutoSubmit(() => {
+				void this.#runLoopIteration(action, prompt);
+			});
+			return;
+		}
 
-		if (!consumeLoopLimitIteration(this.loopLimit)) {
+		if (action === "reset" && (this.vibeModeEnabled || this.#vibeModeEntry !== undefined)) {
+			this.disableLoopMode("Exit vibe mode before using reset loops. Loop mode disabled.");
+			return;
+		}
+
+		// Never overwrite a composer draft, even when a loop runs in the background.
+		// An expired budget still terminates while the user is typing.
+		if (this.#composerHasDraft()) {
+			if (isLoopLimitExhausted(this.loopLimit))
+				return this.disableLoopMode("Loop limit reached. Loop mode disabled.");
+			this.#deferLoopAutoSubmit(() => void this.#runLoopIteration(action, prompt));
+			return;
+		}
+
+		// The shared gate (budget, then the `--while` / `--until` condition) sits
+		// before the budget consume so a halt never burns an iteration that did
+		// not run, and after the blocked-check/defer above so a streaming turn
+		// cannot re-run the command on every retry tick.
+		const sessionId = this.sessionManager.getSessionId();
+		const verdict = await this.#loop.checkIteration({
+			cwd: this.sessionManager.getCwd(),
+			timeoutMs: cfgLoopConditionTimeoutMs.get(settings),
+			sessionId,
+			sessionFile: this.sessionManager.getSessionFile(),
+			isSessionCurrent: () => this.sessionManager.getSessionId() === sessionId,
+		});
+		// Running the condition is an await point: Esc (pauseLoop) or a second
+		// /loop (disableLoopMode) can land mid-command, so re-check the same
+		// guards the method entry used before acting on a now-stale verdict.
+		if (!this.loopModeEnabled || this.loopPrompt !== prompt || !this.onInputCallback) return;
+		if (verdict.kind === "aborted") return;
+		if (verdict.kind === "stop") {
+			this.disableLoopMode(verdict.message);
+			return;
+		}
+
+		// The gate awaited a child process: a turn may have started meanwhile
+		// (async job, idle flush), so re-check before spending budget or
+		// compacting/resetting into the now-busy session.
+		if (this.#isLoopIterationBlocked()) {
+			this.#deferLoopAutoSubmit(() => {
+				void this.#runLoopIteration(action, prompt);
+			});
+			return;
+		}
+
+		// /vibe can be enabled while the gate was awaiting: the pre-gate guard
+		// above is stale, and handleClearCommand would only warn and then let
+		// the iteration submit without resetting. Check the entering transition
+		// too: vibeModeEnabled is still false while activateVibeTools is in
+		// flight, but the reset must not run concurrently with the toolset switch.
+		if (action === "reset" && (this.vibeModeEnabled || this.#vibeModeEntry !== undefined)) {
+			this.disableLoopMode("Exit vibe mode before using reset loops. Loop mode disabled.");
+			return;
+		}
+
+		if (!this.#loop.consumeIteration()) {
 			this.disableLoopMode("Loop limit reached. Loop mode disabled.");
 			return;
 		}
@@ -3149,43 +3216,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.handleClearCommand();
 		}
 		this.#submitLoopPromptWhenReady(prompt);
-	}
-
-	/** Evaluate the `--while` / `--until` condition; false when it said stop or the loop changed meanwhile. */
-	async #passesLoopCondition(prompt: string): Promise<boolean> {
-		const condition = this.loopCondition;
-		if (!condition) return true;
-
-		const controller = new AbortController();
-		// Drop a prior evaluation still in flight instead of leaking a child process Esc can no longer reach.
-		this.#abortLoopCondition();
-		this.#loopConditionAbort = controller;
-		const sessionId = this.sessionManager.getSessionId();
-		let verdict: LoopConditionVerdict;
-		try {
-			verdict = await evaluateLoopCondition(condition, {
-				cwd: this.sessionManager.getCwd(),
-				timeoutMs: cfgLoopConditionTimeoutMs.get(settings),
-				signal: controller.signal,
-				sessionId,
-				sessionFile: this.sessionManager.getSessionFile(),
-				isSessionCurrent: () => this.sessionManager.getSessionId() === sessionId,
-			});
-		} finally {
-			if (this.#loopConditionAbort === controller) this.#loopConditionAbort = undefined;
-		}
-
-		// Esc or a second /loop can land mid-command: re-check before acting on a stale verdict.
-		if (!this.loopModeEnabled || this.loopPrompt !== prompt || !this.onInputCallback) return false;
-		if (verdict.kind === "continue") return true;
-		if (verdict.kind === "aborted") return false;
-		this.disableLoopMode(verdict.message);
-		return false;
-	}
-
-	#abortLoopCondition(): void {
-		this.#loopConditionAbort?.abort();
-		this.#loopConditionAbort = undefined;
 	}
 
 	#syncLoopModeStatus(): void {
@@ -3207,14 +3237,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	disableLoopMode(message?: string): void {
-		const wasEnabled = this.loopModeEnabled;
-		this.loopModeEnabled = false;
-		this.loopModePaused = false;
-		this.loopPrompt = undefined;
-		this.loopLimit = undefined;
-		this.loopCondition = undefined;
+		const wasEnabled = this.#loop.disable();
 		this.#cancelLoopAutoSubmit();
-		this.#abortLoopCondition();
 		this.#syncLoopModeStatus();
 		if (wasEnabled) {
 			if (message) this.showStatus(message);
@@ -3224,10 +3248,12 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	setLoopPrompt(prompt: string): void {
 		if (!this.loopModeEnabled) return;
-		// A manual submit supersedes the pending gate, which was checking the previous iteration.
-		this.#abortLoopCondition();
-		this.loopPrompt = prompt;
-		this.loopModePaused = false;
+		// Any manual submit supersedes whatever gate is currently pending, even
+		// one resubmitting identical text: the gate was checking the *previous*
+		// iteration, and that iteration's turn is about to be superseded either
+		// way. Abort immediately instead of letting it run for up to the
+		// configured timeout in parallel with the turn it can no longer gate.
+		this.#loop.setPrompt(prompt);
 		this.#syncLoopModeStatus();
 	}
 
@@ -3238,10 +3264,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Pause without exiting: the next submitted prompt becomes the loop prompt and resumes iteration. */
 	pauseLoop(): void {
-		this.loopPrompt = undefined;
-		this.loopModePaused = true;
+		this.#loop.pause();
 		this.#cancelLoopAutoSubmit();
-		this.#abortLoopCondition();
 		this.#syncLoopModeStatus();
 	}
 
@@ -3271,18 +3295,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		condition: LoopConditionConfig | undefined,
 		hasPrompt: boolean,
 	): void {
-		this.loopModeEnabled = true;
-		this.loopModePaused = false;
-		this.loopPrompt = undefined;
-		this.loopLimit = createLoopLimitRuntime(limit);
-		this.loopCondition = condition;
+		this.#loop.enable(limit, condition);
 		this.#syncLoopModeStatus();
-		const limitSuffix = limit ? ` Limited to ${describeLoopLimit(limit)}.` : "";
-		const remainingSuffix = this.loopLimit ? ` ${describeLoopLimitRuntime(this.loopLimit)}.` : "";
-		const conditionSuffix = condition ? ` Continuing ${describeLoopCondition(condition)}.` : "";
-		const tail = hasPrompt ? "Repeating it after each turn." : "Your next prompt will repeat after each turn.";
+		// The condition is a *continuation* signal: the first iteration always
+		// runs, and it is re-evaluated before each subsequent one.
 		this.showStatus(
-			`Loop mode enabled.${limitSuffix}${remainingSuffix}${conditionSuffix} ${tail} ${actionKey("app.interrupt", this.keybindings)} suspends the ongoing loop; /loop again to disable.`,
+			this.#loop.describeEnabled(limit, hasPrompt, actionKey("app.interrupt", this.keybindings)),
 			feedback.state,
 		);
 	}
@@ -6681,7 +6699,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 		}
 		if (owned.length === 0) return [];
-		this.#abortLoopCondition();
+		this.#loop.abortCondition();
 		this.#cancelLoopAutoSubmit();
 		this.cancelGoalContinuation();
 		try {
@@ -6798,8 +6816,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * `reason` is the dispose reason; absent, running turns are stopped as by a quit.
 	 */
 	async #teardown(options?: { clearResume?: boolean; reason?: postmortem.Reason }): Promise<void> {
-		// A loop condition, auto-submit or goal continuation must not fire into a disposing session.
-		this.#abortLoopCondition();
+		// An in-flight loop condition (or a deferred auto-submit timer) must not
+		// outlive session disposal: an unaborted `sleep 30`-style condition can
+		// resolve mid-teardown and drive `#loopIteration` into invoking the
+		// pending input callback against a session that is already disposing.
+		this.#loop.abortCondition();
 		this.#cancelLoopAutoSubmit();
 		this.cancelGoalContinuation();
 
