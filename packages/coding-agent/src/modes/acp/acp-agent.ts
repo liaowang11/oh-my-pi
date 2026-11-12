@@ -125,7 +125,7 @@ import {
 	USER_INTERRUPT_LABEL,
 } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
-import { bindSessionMessaging } from "../../session/messaging-host";
+import { bindSessionMessaging, ownMessagingName } from "../../session/messaging-host";
 import type { ModelTokenStatistics, SessionEntry, UsageStatistics } from "../../session/session-entries";
 import {
 	findSessionContinuation,
@@ -681,6 +681,8 @@ type ManagedSessionRecord = {
 	// updates; set only when the client advertises AIR `asyncTasks` and the
 	// session owns a job manager. Released in `#disposeSessionRecord`.
 	asyncTaskRelay: AcpAsyncTaskRelay | undefined;
+	// The cross-session messaging name `#pushSessionInfoUpdate` last sent.
+	sentMessagingName: string | undefined;
 	// The AIR goal snapshot (JSON) `#pushGoalUpdate` last sent, so an unchanged
 	// goal is not re-sent; `undefined` until one was sent.
 	sentGoal: string | undefined;
@@ -3351,6 +3353,7 @@ export class AcpAgent implements Agent {
 			lifetimeReplay: undefined,
 			subagentRelay: undefined,
 			asyncTaskRelay: undefined,
+			sentMessagingName: undefined,
 			sentGoal: undefined,
 			sentPromptSuggestions: undefined,
 			promptSuggestionAbort: undefined,
@@ -5701,6 +5704,30 @@ export class AcpAgent implements Agent {
 		} catch (error) {
 			logger.debug("Failed to push ACP rate limits", { acpSessionId: sessionId, error: String(error) });
 		}
+	}
+
+	/**
+	 * Sends the session's title and cross-session messaging name, each only when
+	 * the client does not have it yet. The name rides in claude-agent-acp's
+	 * `_meta.claudeCode.messagingName` shape, so a client reads both agents' the
+	 * same way.
+	 */
+	async #pushSessionInfoUpdate(record: ManagedSessionRecord, updatedAt = new Date().toISOString()): Promise<void> {
+		const title = record.session.sessionName;
+		const sendTitle = !!title && title !== record.sentTitle;
+		const messagingName = ownMessagingName(record.session);
+		const sendName = messagingName !== undefined && messagingName !== record.sentMessagingName;
+		if (!sendTitle && !sendName) return;
+		if (sendTitle) record.sentTitle = title;
+		if (sendName) record.sentMessagingName = messagingName;
+		await this.#connection.sessionUpdate({
+			sessionId: record.protocolSessionId,
+			update: {
+				sessionUpdate: "session_info_update",
+				...(sendTitle ? { title, updatedAt } : {}),
+				...(sendName ? { _meta: { claudeCode: { messagingName: { address: messagingName } } } } : {}),
+			},
+		});
 	}
 
 	/**
