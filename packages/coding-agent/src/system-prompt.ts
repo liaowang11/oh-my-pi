@@ -628,6 +628,8 @@ export interface BuildSystemPromptOptions {
 	renderSvg?: boolean;
 	/** Whether the reader's UI draws `<img>` pictures and `<iframe>` page screenshots, so the prompt offers them. Default: false */
 	renderEmbeds?: boolean;
+	/** Whether the reader's UI (an ACP client) draws markdown images `![alt](src)`, so the prompt offers those but never `<iframe>`. Default: false */
+	renderImages?: boolean;
 	/** Whether the reader's UI charts numeric Markdown tables, so the prompt routes data to tables and forbids duplicate charts. Default: false */
 	autoGraph?: boolean;
 	/** Whether the reader's UI draws `:::` directive blocks (callouts, folds, tabs, columns), so the prompt offers them. Default: false */
@@ -776,6 +778,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		renderMermaid = true,
 		renderSvg = false,
 		renderEmbeds = false,
+		renderImages = false,
 		autoGraph = false,
 		renderBlocks = false,
 		reactions = false,
@@ -1175,6 +1178,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		renderMermaid,
 		renderSvg,
 		renderEmbeds,
+		renderImages,
 		autoGraph,
 		renderBlocks,
 		reactions,
