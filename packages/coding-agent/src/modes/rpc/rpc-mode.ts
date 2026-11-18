@@ -2306,7 +2306,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	// `--no-ui` hosts show no dialogs, so they cannot approve a plan (see `setPlanMode` below).
 	const hostFeatures: Record<SlashCommandHostFeature, boolean> = { plan: !options.headless, loop: true, goal: true };
-	const getAvailableCommands = async () => buildAvailableSlashCommands(session, hostFeatures);
+	const getAvailableCommands = async () => buildAvailableSlashCommands(session, hostFeatures, undefined, "rpc");
 	const reloadPluginState = async () => {
 		const cwd = session.sessionManager.getCwd();
 		const projectPath = await resolveActiveProjectRegistryPath(cwd);
@@ -2403,6 +2403,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					const releaseSettle = settleWatcher.hold();
 					try {
 						const builtinResult = await executeAcpBuiltinSlashCommand(text, {
+							host: "rpc",
 							session,
 							sessionManager: session.sessionManager,
 							settings: session.settings,

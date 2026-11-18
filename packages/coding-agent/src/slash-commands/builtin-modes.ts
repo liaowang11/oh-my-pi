@@ -30,6 +30,7 @@ import {
 	type ModelPresetSession,
 	saveSessionModelPreset,
 } from "../config/model-presets";
+import { isGoalInterviewActive } from "../goals/mode";
 import { describeLoopCondition } from "../modes/loop-condition";
 import { describeLoopLimitRuntime } from "../modes/loop-limit";
 import type { InteractiveModeContext } from "../modes/types";
@@ -41,6 +42,7 @@ import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
+import { handleAcpGoalCommand, handleAcpGuidedGoalCommand } from "./helpers/goal";
 import { parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
 import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
@@ -357,6 +359,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "plan",
 		icon: "plan",
 		description: "Toggle plan mode (agent plans before executing)",
+		acpDescription: "Toggle read-only planning mode",
 		inlineHint: "[prompt]",
 		acpInputHint: "[on|off|prompt]",
 		hostFeature: "plan",
@@ -443,6 +446,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "goal",
 		icon: "goal",
 		description: "Toggle goal mode (persistent autonomous objective for this session)",
+		acpDescription: "Set and manage a persistent goal for this session",
+		acpInputHint: "[objective|set|show|pause|resume|drop|budget]",
 		subcommands: subcommands({
 			set: ["Set or replace the goal", "<objective>"],
 			show: "Show current goal details",
@@ -454,6 +459,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		inlineHint: "[objective]",
 		allowArgs: true,
 		hostFeature: "goal",
+		handleAcp: handleAcpGoalCommand,
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
 			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
@@ -480,6 +486,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "guided-goal",
 		icon: "compass",
 		description: "Have the agent interview you in chat, then set up goal mode",
+		acpDescription: "Interview for a goal, then set it up in chat",
 		inlineHint: "[rough objective]",
 		allowArgs: true,
 		hostFeature: "goal",
@@ -492,6 +499,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return usage(errorMessage(error), runtime);
 			}
 		},
+		handleAcp: handleAcpGuidedGoalCommand,
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGuidedGoalCommand(prompt, input)),
 	},
 	{

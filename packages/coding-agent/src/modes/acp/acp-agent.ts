@@ -74,6 +74,15 @@ import { getSessionSlashCommands } from "../../extensibility/extensions/get-comm
 import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
 import { loadAllMCPConfigs } from "../../mcp/config";
+import {
+	completeExitingGoal,
+	GOAL_CONTINUATION_MESSAGE_TYPE,
+	isGoalInterviewActive,
+	isStalledGoalContinuation,
+	restoreGoalMode,
+} from "../../goals/mode";
+import { cfgGoalContinuationModes } from "../../goals/settings";
+import { goalContinuationActivity } from "../../goals/state";
 import { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { MCPServerConfig } from "../../mcp/types";
@@ -148,8 +157,8 @@ import { extensionTheme } from "../../ui/extensions/render-output";
 
 const ACP_DEFAULT_MODE_ID = "default";
 const ACP_PLAN_MODE_ID = "plan";
-/** `/plan` drives the session mode; ACP runs no loop or goal controller. */
-const ACP_HOST_FEATURES: Record<SlashCommandHostFeature, boolean> = { plan: true, loop: false, goal: false };
+/** `/plan` drives the session mode and goals run inside prompt turns; ACP runs no loop. */
+const ACP_HOST_FEATURES: Record<SlashCommandHostFeature, boolean> = { plan: true, loop: false, goal: true };
 const DEFAULT_PLAN_FILE_URL = "local://PLAN.md";
 const APPROVE_OPTION = "Approve and execute";
 const REFINE_OPTION = "Refine plan";
@@ -253,6 +262,15 @@ type PromptTurnState = {
 	 */
 	cleanup: Promise<void> | undefined;
 	publishedToolCalls: Map<string, { name: string; delivered: Promise<void> }>;
+	/**
+	 * An agent turn no `session/prompt` owns (a background-job delivery) was
+	 * already streaming when this prompt reserved the slot. Its remaining events,
+	 * up to and including its `agent_end`, still reach this turn's subscription;
+	 * they are forwarded as autonomous output so that `agent_end` cannot settle
+	 * this prompt before its own turn has run. Cleared by that `agent_end`, or by
+	 * this prompt's own `agent_start` if the foreign turn ended unseen.
+	 */
+	inheritedForeignTurn: boolean;
 	usageBaseline: UsageStatistics;
 	unsubscribe: (() => void) | undefined;
 	resolve: (value: PromptResponse) => void;
@@ -463,6 +481,10 @@ type ManagedSessionRecord = {
 	// The title `#pushSessionInfoUpdate` last sent, so an unchanged one is not
 	// re-sent at every turn end or by the rename that already pushed it.
 	sentTitle: string | undefined;
+	// Goal auto-continuation bookkeeping, same rule as the TUI: a continuation
+	// turn that did no tool work, or repeated the previous one, stops the chain
+	// until the user speaks again.
+	goalContinuation: { pendingTurns: number; previousActivity: string | undefined; stalled: boolean };
 	closedError: RequestError | undefined;
 	extensionUserMessageTasks: Set<Promise<void>>;
 };
@@ -1367,6 +1389,7 @@ export class AcpAgent implements Agent {
 					errorTextDelivery: undefined,
 					cleanup: undefined,
 					publishedToolCalls: new Map(),
+					inheritedForeignTurn: record.session.isStreaming,
 					usageBaseline: this.#cloneUsageStatistics(record.session.sessionManager.getUsageStatistics()),
 					unsubscribe: undefined,
 					resolve: pendingPrompt.resolve,
@@ -1374,6 +1397,8 @@ export class AcpAgent implements Agent {
 					promise: pendingPrompt.promise,
 				};
 
+				// A client prompt starts a fresh continuation chain, as a typed TUI message does.
+				record.goalContinuation.pendingTurns = 0;
 				record.promptTurn.unsubscribe = record.session.subscribe(event => {
 					this.#trackPromptEvent(record, event);
 				});
@@ -1459,10 +1484,11 @@ export class AcpAgent implements Agent {
 	#trackPromptEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
 		const turn = record.promptTurn;
 		if (!turn) return;
-		if (event.type === "agent_end")
+		const isOwnTurnEnd = event.type === "agent_end" && !turn.inheritedForeignTurn;
+		if (isOwnTurnEnd)
 			turn.latestTerminalOutcome = this.#resolvePromptOutcome(event, turn.cancelRequested);
 		// Only one terminal handler settles the prompt; it drains the others without waiting on itself.
-		const owner = event.type === "agent_end" && turn.settlementHandler === undefined;
+		const owner = isOwnTurnEnd && turn.settlementHandler === undefined;
 		const handling = this.#handlePromptEvent(record, turn, event, owner).catch((error: unknown) => {
 			logger.warn("ACP prompt event handler failed", { error });
 		});
@@ -1565,6 +1591,9 @@ export class AcpAgent implements Agent {
 				// path below.
 				await this.#waitForPromptEventHandlers(promptTurn);
 			},
+			setAcpMode: async modeId => {
+				await this.setSessionMode({ sessionId: record.session.sessionId, modeId });
+			},
 			notifyTitleChanged: async () => {
 				await this.#trackCommandDelivery(promptTurn, () => this.#pushSessionInfoUpdate(record));
 			},
@@ -1582,7 +1611,10 @@ export class AcpAgent implements Agent {
 		if (builtinResult !== false) {
 			if ("prompt" in builtinResult) {
 				const residualBaseline = new Set(record.extensionUserMessageTasks);
-				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, { images });
+				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, {
+					images,
+					synthetic: builtinResult.synthetic,
+				});
 				// A residual prompt can itself resolve locally (extension command,
 				// custom-TS command, file prompt template). No agent turn means no
 				// `agent_end`, so the prompt turn must be settled here — same pairing
@@ -2128,6 +2160,7 @@ export class AcpAgent implements Agent {
 				this.#handleLifetimeEvent(record, event);
 			});
 			record.lifetimeUnsubscribe = unsubscribeEvents;
+			await this.#restoreStoredGoal(session);
 			await this.#configureExtensions(record);
 			await this.#configureMcpServers(record, mcpServers);
 			this.#sessions.set(record.protocolSessionId, record);
@@ -2135,6 +2168,14 @@ export class AcpAgent implements Agent {
 		} catch (error) {
 			await this.#disposeSessionRecord(record);
 			throw error;
+		}
+	}
+
+	async #restoreStoredGoal(session: AgentSession): Promise<void> {
+		// Cold resume pauses an active goal, matching the interactive session path.
+		const restored = await restoreGoalMode(session, session.sessionManager.buildSessionContext());
+		if (restored?.enabled) {
+			await session.setActiveToolsByName([...new Set([...session.getEnabledToolNames(), "goal"])]);
 		}
 	}
 
@@ -2169,6 +2210,7 @@ export class AcpAgent implements Agent {
 			pendingLifetimeNotifications: undefined,
 			titleUnsubscribe: undefined,
 			sentTitle: undefined,
+			goalContinuation: { pendingTurns: 0, previousActivity: undefined, stalled: false },
 		};
 	}
 
@@ -2313,7 +2355,23 @@ export class AcpAgent implements Agent {
 		if (record.promptTurn !== promptTurn || promptTurn.settled || promptTurn.cancelRequested) {
 			return;
 		}
+		if (promptTurn.inheritedForeignTurn) {
+			// Every agent loop opens with `agent_start`, so one arriving here is this
+			// prompt's own turn: the foreign turn's `agent_end` fired before the
+			// subscription while `isStreaming` was still unwinding.
+			if (event.type === "agent_start") {
+				promptTurn.inheritedForeignTurn = false;
+			} else {
+				if (event.type === "agent_end") promptTurn.inheritedForeignTurn = false;
+				await this.#handleAutonomousEvent(record, event);
+				return;
+			}
+		}
 
+		const streamedAssistantError =
+			event.type === "message_update" &&
+			event.message.role === "assistant" &&
+			event.assistantMessageEvent.type === "error";
 		await this.#forwardSessionEvent(record, event, promptTurn, delivery => {
 			if (!streamedAssistantError) return;
 			// Resolves true only once the error chunk actually reached the
@@ -2334,6 +2392,12 @@ export class AcpAgent implements Agent {
 			if (!settlementOwner) return;
 			await this.#waitForAcpPromptIdle(record, promptTurn);
 			if (promptTurn.cancelRequested) return;
+			try {
+				await this.#finishGoalModeAfterTurn(record);
+			} catch (error) {
+				logger.warn("Failed to finish ACP goal mode after turn", { sessionId: record.session.sessionId, error });
+			}
+			if (promptTurn.cancelRequested) return;
 			await this.#waitForPromptEventHandlers(promptTurn, promptTurn.settlementHandler);
 			// Cancellation may have settled this prompt while the owner was waiting.
 			// Never reset or settle a subsequent prompt's state.
@@ -2346,11 +2410,84 @@ export class AcpAgent implements Agent {
 				this.#finishPrompt(record, undefined, outcome);
 				return;
 			}
-			this.#finishPrompt(record, {
+			const response: PromptResponse = {
 				stopReason: outcome,
 				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
-			});
+			};
+			if (response.stopReason === "end_turn" && this.#continueGoalInPromptTurn(record, promptTurn, response)) {
+				return;
+			}
+			this.#finishPrompt(record, response);
 		}
+	}
+
+	/**
+	 * Run the next goal-continuation turn inside the prompt turn that just
+	 * ended, instead of settling it. Upstream keeps agent-initiated work inside
+	 * an owning `session/prompt` for ACP (async job deliveries drain the same
+	 * way) so the client shows the session busy and `session/cancel` can stop
+	 * it; cancelling aborts the turn, which pauses the goal. The continuation's
+	 * own `agent_end` re-enters here and either continues or settles.
+	 */
+	#continueGoalInPromptTurn(
+		record: ManagedSessionRecord,
+		promptTurn: PromptTurnState,
+		response: PromptResponse,
+	): boolean {
+		const { session } = record;
+		const continuation = record.goalContinuation;
+		if (continuation.stalled || promptTurn.cancelRequested || record.promptTurn !== promptTurn) return false;
+		if (!cfgGoalContinuationModes.get(session.settings).includes("acp")) return false;
+		if (session.getPlanModeState()?.enabled) return false;
+		const prompt = session.goalRuntime.buildContinuationPrompt();
+		if (!prompt) return false;
+		continuation.pendingTurns++;
+		promptTurn.settlementHandler = undefined;
+		promptTurn.latestTerminalOutcome = undefined;
+		const settle = (): void => {
+			continuation.pendingTurns = Math.max(0, continuation.pendingTurns - 1);
+			if (this.#ownsSettlement(record, promptTurn)) this.#finishPrompt(record, response);
+		};
+		session
+			.promptCustomMessage({
+				customType: GOAL_CONTINUATION_MESSAGE_TYPE,
+				content: prompt,
+				display: false,
+				attribution: "agent",
+			})
+			.then(
+				started => {
+					// `true` resolves after the continuation's own `agent_end` already
+					// decided this turn's fate; only a turn that never ran settles here.
+					if (!started) settle();
+				},
+				(error: unknown) => {
+					if (!(error instanceof AgentBusyError)) {
+						logger.warn("ACP goal continuation failed", { sessionId: session.sessionId, error });
+					}
+					settle();
+				},
+			);
+		return true;
+	}
+
+	#trackGoalContinuation(record: ManagedSessionRecord, event: AgentSessionEvent): void {
+		const continuation = record.goalContinuation;
+		if (event.type === "message_start" && event.message.role === "user" && !event.message.synthetic) {
+			continuation.stalled = false;
+			continuation.previousActivity = undefined;
+			return;
+		}
+		if (event.type !== "agent_end") return;
+		if (continuation.pendingTurns === 0) {
+			continuation.stalled = false;
+			continuation.previousActivity = undefined;
+			return;
+		}
+		continuation.pendingTurns--;
+		const activity = goalContinuationActivity(event.messages);
+		continuation.stalled = isStalledGoalContinuation(activity, continuation.previousActivity);
+		continuation.previousActivity = activity;
 	}
 
 	/**
@@ -2368,6 +2505,7 @@ export class AcpAgent implements Agent {
 			if (event.type === "agent_end") {
 				await this.#flushMissedFinalAssistantText(record, event);
 				await this.#flushUnreportedTurnError(record, undefined, event);
+				await this.#finishGoalModeAfterTurn(record);
 				record.liveMessageId = undefined;
 				record.liveMessageProgress = undefined;
 			}
@@ -2382,6 +2520,7 @@ export class AcpAgent implements Agent {
 		promptTurn?: PromptTurnState,
 		onDelivery?: (delivery: Promise<void>) => void,
 	): Promise<void> {
+		this.#trackGoalContinuation(record, event);
 		// Starts can be suppressed by the mapper, and providers can reuse IDs in later steps.
 		// Invalidate synchronously, before any delivery awaits, so an older end cannot erase a newer start.
 		if (promptTurn && (event.type === "tool_execution_start" || event.type === "tool_execution_end")) {
@@ -2437,6 +2576,18 @@ export class AcpAgent implements Agent {
 			record.toolArgsById.delete(event.toolCallId);
 		}
 		this.#clearLiveAssistantMessageAfterEvent(record, event);
+	}
+
+	async #finishGoalModeAfterTurn(record: ManagedSessionRecord): Promise<void> {
+		const { session } = record;
+		const completed = completeExitingGoal(session);
+		// ACP keeps the `goal` tool enabled exactly while a goal is enabled or a
+		// /guided-goal interview is running (tool on, no goal yet), so drop it
+		// once the goal completes or is paused by the agent.
+		const state = session.getGoalModeState();
+		if ((completed || (state && !state.enabled)) && session.getEnabledToolNames().includes("goal")) {
+			await session.setActiveToolsByName(session.getEnabledToolNames().filter(name => name !== "goal"));
+		}
 	}
 
 	/**
@@ -2862,6 +3013,9 @@ export class AcpAgent implements Agent {
 			throw new Error(`Unsupported ACP mode: ${modeId}`);
 		}
 		if (modeId === ACP_PLAN_MODE_ID) {
+			if (session.getGoalModeState() || isGoalInterviewActive(session)) {
+				throw new Error("Exit goal mode before entering plan mode.");
+			}
 			const previous = session.getPlanModeState();
 			const planFilePath = previous?.planFilePath ?? DEFAULT_PLAN_FILE_URL;
 			session.setPlanModeState({
