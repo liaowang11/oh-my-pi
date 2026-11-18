@@ -5,10 +5,10 @@ import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { ExtensionRunner } from "../extensibility/extensions";
 import { getSkillSlashCommandName, type Skill } from "../extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
-import { ACP_BUILTIN_RESERVED_NAMES, isAcpBuiltinShadowedName } from "./acp-builtins";
+import { builtinReservedNames, isAcpBuiltinShadowedName, resolveTextSlashCommandHandler } from "./acp-builtins";
 import { compactInputHint } from "./builtin-lifecycle";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL } from "./builtin-registry";
-import type { SlashCommandHostFeature } from "./types";
+import type { SlashCommandHostFeature, TextSlashCommandHost } from "./types";
 
 export type AvailableSlashCommandSource = "builtin" | "skill" | "extension" | "custom" | "mcp_prompt" | "file";
 
@@ -42,9 +42,11 @@ export async function buildAvailableSlashCommands(
 	hostFeatures: Readonly<Record<SlashCommandHostFeature, boolean>>,
 	loadFileCommands: (cwd: string) => Promise<FileSlashCommand[]> = cwd =>
 		loadSlashCommands({ cwd, extensionRoots: session.effectiveExtensionRoots }),
+	host: TextSlashCommandHost = "acp",
 ): Promise<InternalAvailableSlashCommand[]> {
 	const commands: InternalAvailableSlashCommand[] = [];
 	const seenNames = new Set<string>();
+	const reservedNames = builtinReservedNames(host);
 	const appendCommand = (command: InternalAvailableSlashCommand): void => {
 		if (seenNames.has(command.name)) return;
 		seenNames.add(command.name);
@@ -52,7 +54,7 @@ export async function buildAvailableSlashCommands(
 	};
 
 	for (const command of BUILTIN_SLASH_COMMANDS_INTERNAL) {
-		if (!command.handle) continue;
+		if (!resolveTextSlashCommandHandler(command, host)) continue;
 		if (command.hostFeature && !hostFeatures[command.hostFeature]) {
 			// Still dispatched as a builtin, so no other command may be listed under its names.
 			for (const name of [command.name, ...(command.aliases ?? [])]) seenNames.add(name);
@@ -75,8 +77,8 @@ export async function buildAvailableSlashCommands(
 		});
 		// ACP dispatch resolves builtin aliases before `session.prompt()` sees the
 		// input, so a custom/file command sharing an alias would be advertised but
-		// never run. Reserve aliases here too; TUI-only builtins are skipped above,
-		// so their aliases stay available.
+		// never run. Reserve aliases here too; commands unavailable to this host
+		// are skipped above, so their aliases stay available.
 		for (const alias of command.aliases ?? []) seenNames.add(alias);
 	}
 
@@ -93,8 +95,8 @@ export async function buildAvailableSlashCommands(
 
 	const runner = session.extensionRunner;
 	if (runner) {
-		for (const command of runner.getRegisteredCommands(ACP_BUILTIN_RESERVED_NAMES)) {
-			if (isAcpBuiltinShadowedName(command.name)) continue;
+		for (const command of runner.getRegisteredCommands(reservedNames)) {
+			if (isAcpBuiltinShadowedName(command.name, reservedNames)) continue;
 			appendCommand({
 				name: command.name,
 				description: command.description ?? "(extension command)",

@@ -84,6 +84,12 @@ import type {
 } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash-commands";
+import {
+	completeExitingGoal,
+	GOAL_CONTINUATION_MESSAGE_TYPE,
+	isStalledGoalContinuation,
+	restoreGoalMode,
+} from "../goals/mode";
 import { rescopeSessionToCwd } from "../session/cwd-rescope";
 import { copyLocalArtifacts, type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
 
@@ -440,7 +446,7 @@ import {
 } from "../extensibility/settings";
 import { renderGuidedGoalInterview } from "../goals/guided-interview";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../goals/settings";
-import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../goals/state";
+import { type GoalModeState, goalContinuationActivity } from "../goals/state";
 import {
 	formatGoalDetails,
 	GOAL_ALREADY_ACTIVE,
@@ -3128,7 +3134,11 @@ export class InteractiveMode implements InteractiveModeContext {
 				if (this.#isShuttingDown || this.#isAutoSubmitBlocked() || !this.#goalContinuationReady()) return;
 				this.#pendingGoalContinuationTurns++;
 				this.onInputCallback!(
-					this.startPendingSubmission({ text: prompt, customType: "goal-continuation", display: false }),
+					this.startPendingSubmission({
+						text: prompt,
+						customType: GOAL_CONTINUATION_MESSAGE_TYPE,
+						display: false,
+					}),
 				);
 			} finally {
 				this.syncIdleMaintenanceView();
@@ -3708,7 +3718,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			cancelled: false,
 			started: false,
 		};
-		if (submission.customType !== "goal-continuation") {
+		if (submission.customType !== GOAL_CONTINUATION_MESSAGE_TYPE) {
 			this.#pendingGoalContinuationTurns = 0;
 			this.syncIdleMaintenanceView();
 		}
@@ -3740,7 +3750,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		submission.cancelled = true;
 		this.#pendingSubmittedInput = undefined;
 		this.clearOptimisticUserMessage();
-		if (submission.customType === "goal-continuation") this.#releaseGoalContinuationTurn();
+		if (submission.customType === GOAL_CONTINUATION_MESSAGE_TYPE) this.#releaseGoalContinuationTurn();
 		this.#clearSubmissionRow();
 		if (!submission.customType && !preserveDraft) {
 			// Keep anything typed or attached since Enter cleared the draft, after the recovered input.
@@ -3839,7 +3849,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	finishPendingSubmission(input: SubmittedUserInput): void {
 		// A started continuation the session refused or dropped gets no `agent_end` to release its reservation.
-		if (input.customType === "goal-continuation" && input.started && !input.dispatched) {
+		if (input.customType === GOAL_CONTINUATION_MESSAGE_TYPE && input.started && !input.dispatched) {
 			this.#releaseGoalContinuationTurn();
 		}
 		if (this.#pendingSubmittedInput !== input) return;
@@ -4719,8 +4729,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.#pendingGoalContinuationTurns > 0) {
 			this.#pendingGoalContinuationTurns--;
 			const activity = goalContinuationActivity(event.messages);
-			this.#goalSuppressNextContinuation =
-				activity.length === 0 || activity === this.#previousGoalContinuationActivity;
+			this.#goalSuppressNextContinuation = isStalledGoalContinuation(
+				activity,
+				this.#previousGoalContinuationActivity,
+			);
 			this.#previousGoalContinuationActivity = activity;
 		} else {
 			this.#resetGoalContinuationSuppression();
@@ -4871,35 +4883,19 @@ export class InteractiveMode implements InteractiveModeContext {
 			restorePlanModel: Object.keys(sessionContext.models).length === 0,
 		});
 		await VibeSessionRegistry.global().rehydrate(vibeSession);
-		if (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused") {
-			if (!cfgGoalEnabled.get(this.session.settings)) {
-				this.session.goalRuntime.clearAccounting();
-				this.sessionManager.appendModeChange("none");
-				return;
-			}
-			const goal = goalFromModeData(sessionContext.modeData);
-			if (!goal) {
-				this.sessionManager.appendModeChange("none");
-				return;
-			}
-			// A --no-tools session cannot run the goal; leave it journaled for a session that can.
-			if (this.session.restrictToolNames) {
-				this.session.goalRuntime.clearAccounting();
-				return;
-			}
-			this.session.setGoalModeState({ enabled: sessionContext.mode === "goal", mode: "active", goal });
-			const restored = await this.session.goalRuntime.onThreadResumed({
-				preserveActiveGoal: options?.preserveActiveGoal,
-			});
-			this.goalModeEnabled = restored?.enabled === true;
-			this.goalModePaused = restored?.enabled !== true && restored?.goal.status === "paused";
-			// The initial active tool set never includes "goal": re-add it for this goal.
-			if (restored?.goal) {
-				const enabledTools = this.session.getEnabledToolNames();
-				const added = !enabledTools.includes("goal");
-				if (added) this.#goalToolAddedByMode = true;
-				await this.session.setActiveToolsByName([...new Set([...enabledTools, "goal"])], { modeSwitch: added });
-			}
+		const restored = await restoreGoalMode(this.session, sessionContext, {
+			preserveActiveGoal: options?.preserveActiveGoal,
+		});
+		if (restored === null) return;
+		if (restored) {
+			this.goalModeEnabled = restored.enabled;
+			this.goalModePaused = !restored.enabled && restored.goal.status === "paused";
+			// sdk.ts excludes "goal" from the initial active tool set unconditionally.
+			// Re-add it now so the agent can call resume, complete, or drop on this goal.
+			const enabledTools = this.session.getEnabledToolNames();
+			const added = !enabledTools.includes("goal");
+			if (added) this.#goalToolAddedByMode = true;
+			await this.session.setActiveToolsByName([...new Set([...enabledTools, "goal"])], { modeSwitch: added });
 			this.#updateGoalModeStatus();
 			return;
 		}
@@ -5176,16 +5172,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		using _hold = this.#holdModeChanges();
 		// Not gated on goalModeEnabled: a pause's goal_updated clears that flag before this runs.
 		await this.#removeGoalToolPreservingRoster();
-		const currentState = this.session.getGoalModeState();
 		if (options?.reason === "completed") {
-			this.session.setGoalModeState(undefined);
-			this.sessionManager.appendModeChange("none");
-			this.sessionManager.appendCustomEntry("goal-completed", {
-				objective: currentState?.goal?.objective,
-				tokensUsed: currentState?.goal?.tokensUsed,
-				tokenBudget: currentState?.goal?.tokenBudget,
-				timeUsedSeconds: currentState?.goal?.timeUsedSeconds,
-			});
+			completeExitingGoal(this.session);
 		}
 		this.#resetGoalMode(options?.paused ?? false);
 		if (options?.silent) return;

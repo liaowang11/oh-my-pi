@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { buildAvailableSlashCommands } from "@oh-my-pi/pi-coding-agent/slash-commands/available-commands";
 
 type FileCommand = { name: string; description: string; content: string; source: string; argumentHint?: string };
@@ -100,6 +101,28 @@ describe("buildAvailableSlashCommands", () => {
 		const on = (await build({ isSpotlightCompactionAvailable: () => true })).byName.compact;
 		expect(on.input?.hint).toContain("spotlight");
 		expect(on.subcommands?.map(mode => mode.name)).toContain("spotlight");
+	});
+
+	test("lists the goal commands for both text hosts, each with its own handler", async () => {
+		const session = {
+			customCommands: [],
+			skills: [],
+			sessionManager: { getCwd: () => process.cwd() },
+			setSlashCommands() {},
+			isSpotlightCompactionAvailable: () => false,
+		};
+		const features = { plan: true, loop: true, goal: true };
+		for (const host of ["acp", "rpc"] as const) {
+			const names = (await buildAvailableSlashCommands(session as never, features, async () => [], host)).map(
+				command => command.name,
+			);
+			expect(names).toEqual(expect.arrayContaining(["goal", "guided-goal", "loop", "model"]));
+		}
+		// RPC never reaches the ACP handler, which works without a goal controller.
+		const output: string[] = [];
+		const runtime = { host: "rpc", output: (text: string) => void output.push(text) };
+		await executeAcpBuiltinSlashCommand("/goal show", runtime as never);
+		expect(output[0]).toContain("not available");
 	});
 
 	test("does not advertise custom or file commands shadowed by a builtin alias", async () => {
