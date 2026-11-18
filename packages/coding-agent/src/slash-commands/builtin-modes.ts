@@ -31,6 +31,7 @@ import {
 	modelPresetSaveOutcome,
 	saveModelPreset,
 } from "../config/model-presets";
+import { isGoalInterviewActive } from "../goals/mode";
 import { describeLoopCondition } from "../modes/loop-condition";
 import { describeLoopLimitRuntime } from "../modes/loop-limit";
 import type { InteractiveModeContext } from "../modes/types";
@@ -42,6 +43,7 @@ import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
+import { handleAcpGoalCommand, handleAcpGuidedGoalCommand } from "./helpers/goal";
 import { parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
 import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
@@ -333,8 +335,37 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "plan",
 		icon: "plan",
 		description: "Toggle plan mode (agent plans before executing)",
+		acpDescription: "Toggle read-only planning mode",
 		inlineHint: "[prompt]",
 		allowArgs: true,
+		handleAcp: async (command, runtime) => {
+			const setMode = runtime.setAcpMode;
+			if (!setMode) {
+				await runtime.output("Plan mode is unavailable in this host.");
+				return;
+			}
+			if (runtime.session.getPlanModeState()?.enabled) {
+				await setMode("default");
+				await runtime.output("Plan mode disabled.");
+				return;
+			}
+			if (!cfgPlanEnabled.get(runtime.settings)) {
+				await runtime.output("Plan mode is disabled. Enable it in settings (plan.enabled).");
+				return;
+			}
+			if (runtime.session.getGoalModeState() || isGoalInterviewActive(runtime.session)) {
+				await runtime.output("Exit goal mode first.");
+				return;
+			}
+			if (runtime.session.getVibeModeState()?.enabled) {
+				await runtime.output("Exit vibe mode first.");
+				return;
+			}
+			await setMode("plan");
+			const initialPrompt = command.args.trim();
+			if (initialPrompt) return { prompt: initialPrompt };
+			await runtime.output("Plan mode enabled.");
+		},
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgPlanEnabled.get(runtime.ctx.settings)) return "Plan: disabled in settings";
 			if (runtime.ctx.planModeEnabled) {
@@ -372,6 +403,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "goal",
 		icon: "goal",
 		description: "Toggle goal mode (persistent autonomous objective for this session)",
+		acpDescription: "Set and manage a persistent goal for this session",
+		acpInputHint: "[objective|set|show|pause|resume|drop|budget]",
 		subcommands: subcommands({
 			set: ["Set or replace the goal", "<objective>"],
 			show: "Show current goal details",
@@ -382,6 +415,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		}),
 		inlineHint: "[objective]",
 		allowArgs: true,
+		handleAcp: handleAcpGoalCommand,
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
 			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
@@ -394,8 +428,10 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "guided-goal",
 		icon: "compass",
 		description: "Have the agent interview you in chat, then set up goal mode",
+		acpDescription: "Interview for a goal, then set it up in chat",
 		inlineHint: "[rough objective]",
 		allowArgs: true,
+		handleAcp: handleAcpGuidedGoalCommand,
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGuidedGoalCommand(prompt, input)),
 	},
 	{
