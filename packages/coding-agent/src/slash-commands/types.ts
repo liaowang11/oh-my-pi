@@ -53,14 +53,20 @@ export interface ParsedSlashCommand {
 /**
  * Result returned by a slash-command handler: `undefined` (or a plain `return`) and
  * `{ consumed: true }` mean handled; `{ prompt }` passes `prompt` on as the new user input.
+ *   `synthetic` sends it as a hidden developer message, as `/guided-goal` does.
  */
 export type SlashCommandResult =
 	| undefined
 	| { consumed: true; agentInvoked?: boolean; failed?: boolean }
-	| { prompt: string };
+	| { prompt: string; synthetic?: boolean };
+
+/** Text-mode hosts that dispatch builtin slash commands without the TUI. */
+export type TextSlashCommandHost = "acp" | "rpc";
 
 /** Runtime for text/ACP-mode handlers; implementations MUST NOT depend on TUI-only state. */
 export interface SlashCommandRuntime {
+	/** Text-command host; omitted for ACP-compatible callers. */
+	host?: TextSlashCommandHost;
 	session: AgentSession;
 	sessionManager: SessionManager;
 	settings: Settings;
@@ -97,6 +103,8 @@ export interface SlashCommandRuntime {
 	) => Promise<"connected" | "connecting" | "disconnected" | undefined>;
 	/** The host's live MCP manager (ACP keeps one for client-declared servers that live in no config file). */
 	mcpManager?: MCPManager | undefined;
+	/** ACP host mode switch; absent from the RPC text-command host. */
+	setAcpMode?: (modeId: "default" | "plan") => Promise<void>;
 	notifyTitleChanged?: () => Promise<void> | void;
 	notifySessionPinChanged?: (sessionId: string, pinned: boolean) => Promise<void> | void;
 	/**
@@ -125,7 +133,7 @@ export interface TuiSlashCommandRuntime {
 
 // Handlers are unions of a result-returning and a void-returning function type so a bare
 // `return` typechecks under TS 5.x, which does not coerce `() => void` to `() => T | undefined`.
-type SlashCommandHandler<Runtime> =
+export type SlashCommandHandler<Runtime = SlashCommandRuntime> =
 	| ((command: ParsedSlashCommand, runtime: Runtime) => SlashCommandResult | Promise<SlashCommandResult>)
 	| ((command: ParsedSlashCommand, runtime: Runtime) => void | Promise<void>);
 
@@ -141,6 +149,8 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 	acpInputHint?: string;
 	/** Text/ACP-mode handler; the TUI adapts it when no `handleTui` is provided. */
 	handle?: SlashCommandHandler<SlashCommandRuntime>;
+	/** ACP-only handler. RPC dispatch uses `handle` and does not advertise this command. */
+	handleAcp?: SlashCommandHandler<SlashCommandRuntime>;
 	/** TUI-only handler that supersedes `handle` (selectors, wizards, dashboards). */
 	handleTui?: SlashCommandHandler<TuiSlashCommandRuntime>;
 }
@@ -149,4 +159,4 @@ export interface SlashCommandSpec extends BuiltinSlashCommand {
 export type AcpBuiltinSlashCommandResult =
 	| false
 	| { consumed: true; agentInvoked?: boolean; failed?: boolean }
-	| { prompt: string };
+	| { prompt: string; synthetic?: boolean };
