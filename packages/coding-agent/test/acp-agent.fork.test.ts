@@ -236,6 +236,16 @@ class FakeAgentSession {
 	activeToolNames: string[] = [];
 	promptHook: (() => Promise<void>) | undefined;
 	asyncJobManager: AsyncJobManager | undefined;
+	/** Records the ACP host starting and stopping `/schedule` delivery. */
+	scheduledPromptsCalls: string[] = [];
+	scheduledPrompts = {
+		start: () => {
+			this.scheduledPromptsCalls.push("start");
+		},
+		stop: () => {
+			this.scheduledPromptsCalls.push("stop");
+		},
+	};
 	#listeners = new Set<(event: AgentSessionEvent) => void>();
 	/** Backs `assistantEntryId`: the entry id a test streams an assistant message under. */
 	assistantEntryIds = new WeakMap<object, string>();
@@ -927,6 +937,16 @@ async function createStoredSession(harness: AgentHarness): Promise<FakeAgentSess
 }
 
 describe("ACP agent", () => {
+	it("delivers /schedule prompts while the ACP session is open", async () => {
+		const harness = await createHarness();
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const session = harness.findSession(created.sessionId)!;
+		expect(session.scheduledPromptsCalls).toEqual(["start"]);
+		await harness.agent.closeSession({ sessionId: created.sessionId });
+		expect(session.scheduledPromptsCalls).toEqual(["start", "stop"]);
+		await harness.agent.dispose();
+	});
+
 	it("keeps the ACP handle after the durable session changes", async () => {
 		const elicitations: CreateElicitationRequest[] = [];
 		const permissions: RequestPermissionRequest[] = [];
