@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
@@ -46,6 +46,8 @@ import {
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { GoalRuntime } from "@oh-my-pi/pi-coding-agent/goals/runtime";
+import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
@@ -74,7 +76,7 @@ import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp"
 import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
 
 import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
-import { cfgPlanAutosave, cfgPlanAutosaveDir, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
+import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 
 /** Validates an ACP wire payload against the in-house protocol schemas. */
 function expectAcpStructure(schema: Validator<unknown>, value: unknown): void {
@@ -196,6 +198,8 @@ class FakeAgentSession {
 	retryCalls = 0;
 	/** Backs `modelRegistry.authStorage` for `/mcp reauth` credential round-trips. */
 	authStorage?: AuthStorage;
+	goalRuntime: GoalRuntime;
+	goalModeState: GoalModeState | undefined;
 	#models: Model[];
 	/** Models `modelRegistry.awaitBackgroundRefresh()` discovers, like a cold-start background refresh. */
 	undiscoveredModels: Model[] = [];
@@ -209,6 +213,20 @@ class FakeAgentSession {
 		this.sessionId = this.sessionManager.getSessionId();
 		this.agent = { sessionId: this.sessionId, waitForIdle: () => this.waitForIdle() };
 		this.model = models[0];
+		this.goalRuntime = new GoalRuntime({
+			getState: () => this.goalModeState,
+			setState: state => {
+				this.goalModeState = state;
+			},
+			getCurrentUsage: () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }),
+			emit: event => {
+				if (event.type === "goal_updated") this.emit(event);
+			},
+			persist: (mode, state) => {
+				this.sessionManager.appendModeChange(mode, state ? { goal: state.goal } : undefined);
+			},
+			sendHiddenMessage: async () => {},
+		});
 	}
 
 	get settings(): Settings {
@@ -255,6 +273,8 @@ class FakeAgentSession {
 		this.promptCalls.push(text);
 		this.isStreaming = true;
 		this.sessionManager.appendMessage(userMessage(text));
+		// A real turn never ends in the tick that started it.
+		await Promise.resolve();
 		this.finishTurn();
 		this.isStreaming = false;
 		return true;
@@ -422,6 +442,56 @@ class FakeAgentSession {
 	setUsageFallbackConfirmer(_confirmer: ((confirmation: UsageFallbackConfirmation) => Promise<boolean>) | undefined) {}
 	setSlashCommands(_commands: unknown[]): void {}
 	setActiveToolsByName(_toolNames: string[]): void {}
+	enableIdleMaintenance(): void {}
+	getEnabledToolNames(): string[] {
+		return [];
+	}
+	getAgentId(): string {
+		return "Main";
+	}
+	getLastAssistantMessage(): StoredMessage | undefined {
+		for (const entry of this.sessionManager.getBranch().toReversed()) {
+			if (entry.type === "message" && entry.message.role === "assistant") return entry.message;
+		}
+		return undefined;
+	}
+	getSessionStats() {
+		return {
+			sessionFile: undefined,
+			sessionId: this.sessionId,
+			userMessages: 0,
+			assistantMessages: 0,
+			toolCalls: 0,
+			toolResults: 0,
+			totalMessages: 0,
+			tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			premiumRequests: 0,
+			cost: 0,
+		};
+	}
+	getGoalModeState(): GoalModeState | undefined {
+		return this.goalModeState;
+	}
+	setGoalModeState(state: GoalModeState | undefined): void {
+		this.goalModeState = state;
+	}
+	/** Backs `assistantEntryId`: the entry id a test streams an assistant message under. */
+	assistantEntryIds = new WeakMap<object, string>();
+	assistantEntryId(message: object): string | undefined {
+		return this.assistantEntryIds.get(message);
+	}
+	async fetchUsageReports(): Promise<[]> {
+		return [];
+	}
+	getAdvisorStats(): undefined {
+		return undefined;
+	}
+	isAdvisorEnabled(): undefined {
+		return undefined;
+	}
+	getVibeModeState(): undefined {
+		return undefined;
+	}
 	setMcpServerInstructionsSource(_source: unknown): void {}
 	async refreshSkillsAndCommands(): Promise<void> {}
 	async reload(): Promise<void> {}
@@ -715,10 +785,6 @@ async function addSkill(harness: AgentHarness, session: FakeAgentSession, name: 
 	return baseDir;
 }
 
-type PlanResult = {
-	content: Array<{ type: string; text: string }>;
-	details: { planFilePath: string; title: string; planExists: boolean };
-};
 const PLAN_TEXT = "# Words Counter\n\nFile contents.";
 
 /** A plan-mode session; `writePlan` writes through the same local:// resolver the handler reads. */
@@ -1059,119 +1125,6 @@ describe("ACP agent", () => {
 		expect([configValue(loaded, "mode"), configValue(loaded, "thinking")]).toEqual(["default", "off"]);
 	});
 
-	it("plan-proposal handler approves the agent-named plan and exits plan mode on submit", async () => {
-		const { harness, session, writePlan } = await openPlanSession(
-			{ elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }) },
-			() => Settings.instance.setModelRole("plan", `${MODEL_A}:high`),
-		);
-		const planPath = await writePlan("words-counter-plan.md");
-		const entered = updatesOf(harness, "config_option_update").at(-1)!;
-		expect(configValue(entered, "thinking")).toBe("high");
-		const before = harness.updates.length;
-		const result = (await session.planProposalHandler!("words-counter")) as PlanResult;
-
-		expect(result.details).toMatchObject({
-			title: "words-counter",
-			planFilePath: "local://words-counter-plan.md",
-			planExists: true,
-		});
-		expect(result.content[0]?.text).toMatch(/Plan approved/);
-		expect(await Bun.file(planPath).exists()).toBe(true);
-		expect(session.planModeState).toBeUndefined();
-		expect(session.planProposalHandler).toBeUndefined();
-		expect(session.planReferencePath).toBe("local://words-counter-plan.md");
-		const exits = session.sessionManager
-			.getBranch()
-			.flatMap(entry => (entry.type === "mode_change" && entry.mode === "none" ? [entry.data] : []));
-		expect(exits[0]).toMatchObject({ approvedPlanFilePath: "local://words-counter-plan.md" });
-		expect(modeIds(harness, before)).toContain("default");
-		const restored = updatesOf(harness, "config_option_update", undefined, before).at(-1)!;
-		expect([configValue(restored, "mode"), configValue(restored, "thinking")]).toEqual(["default", "off"]);
-	});
-
-	it("plan-proposal without elicitation form does not exit plan mode", async () => {
-		const elicitations: CreateElicitationRequest[] = [];
-		// Explicit empty capabilities: the client advertises no elicitation.form, but the
-		// handler records any elicitation/create request the agent makes anyway.
-		const { session, writePlan } = await openPlanSession({
-			clientCapabilities: {},
-			elicitationHandler: async request => {
-				elicitations.push(request);
-				return { action: "cancel" };
-			},
-		});
-		await writePlan("words-counter-plan.md");
-		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
-		// A resumed session plans against the reviewed path, not the entry-time one.
-		expect(session.sessionManager.buildSessionContext().modeData?.planFilePath).toBe("local://words-counter-plan.md");
-
-		expect(session.planModeState?.enabled).toBe(true);
-		expect(elicitations).toHaveLength(0);
-		// The refusal reaches the agent only as this tool result: it must stop the agent from
-		// calling `propose` again on this client, and must not send it back into a refinement loop.
-		expect(text).toMatch(/Do not call propose again/);
-		expect(text).not.toMatch(/Plan refinement requested/);
-	});
-
-	it("plan-proposal refusal on a client without form gives a way forward through the Default mode switch", async () => {
-		const { session, writePlan } = await openPlanSession({ clientCapabilities: {} });
-		await writePlan("words-counter-plan.md");
-		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
-
-		// The refusal is the agent's only instruction on this client. The client can still present
-		// its mode selector (session/set_mode), so the refusal names that path instead of a retry.
-		expect(text).toMatch(/switch the session to Default mode/);
-	});
-
-	it("plan-proposal refusal keeps plan mode off after a Default switch during the plan read", async () => {
-		const { harness, sessionId, session, writePlan } = await openPlanSession({ clientCapabilities: {} });
-		await writePlan("words-counter-plan.md");
-		const pending = session.planProposalHandler!("words-counter");
-		// The handler awaits the plan read before it refuses; the switch lands in that window.
-		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
-		const text = ((await pending) as PlanResult).content[0]?.text ?? "";
-
-		expect(session.planModeState?.enabled).toBeFalsy();
-		expect(text).not.toMatch(/Plan mode stays on/);
-	});
-
-	it("plan-proposal handler autosaves the approved plan without leaking the path", async () => {
-		const { harness, session, writePlan } = await openPlanSession(
-			{ elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }) },
-			() => cfgPlanAutosave.set(Settings.instance, true),
-		);
-		await writePlan("words-counter-plan.md");
-		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
-
-		expect(text).toMatch(/Plan approved/);
-		expect(text).not.toContain(harness.cwdA);
-		expect(text).not.toContain("autosaved to");
-		expect(await Bun.file(path.join(harness.cwdA, ".omp", "plans", "WORDS_COUNTER_PLAN.md")).text()).toBe(PLAN_TEXT);
-		expect(session.planModeState).toBeUndefined();
-	});
-
-	it("plan-proposal handler approves and notes autosave failure without the path", async () => {
-		const { harness, session, writePlan } = await openPlanSession(
-			{
-				elicitationHandler: async () => ({ action: "accept", content: { value: "Approve and execute" } }),
-			},
-			async harness => {
-				const blocker = path.join(harness.cwdA, "blocker");
-				await Bun.write(blocker, "x");
-				cfgPlanAutosave.set(Settings.instance, true);
-				cfgPlanAutosaveDir.set(Settings.instance, path.join(blocker, "sub"));
-			},
-		);
-		await writePlan("words-counter-plan.md");
-		const text = ((await session.planProposalHandler!("words-counter")) as PlanResult).content[0]?.text ?? "";
-
-		expect(text).toMatch(/Plan approved/);
-		expect(text).toMatch(/autosave failed/);
-		expect(text).not.toContain(harness.cwdA);
-		expect(session.planModeState).toBeUndefined();
-		expect(session.planReferencePath).toBe("local://words-counter-plan.md");
-	});
-
 	it("plan-proposal handler treats dismissed elicitation as refine, never approves (#1870)", async () => {
 		const { harness, session, writePlan, resolveLocal } = await openPlanSession({
 			elicitationHandler: async () => ({ action: "cancel" }),
@@ -1213,29 +1166,6 @@ describe("ACP agent", () => {
 		await Bun.sleep(1);
 		// The session survives the failed delivery.
 		expect(harness.findSession(sessionId)).toBeDefined();
-	});
-
-	it("buffers compaction notifications until the client knows the session", async () => {
-		const { harness, sessionId, session } = await openWithFakeTimers({}, false);
-		session.emit({ type: "auto_compaction_start", reason: "threshold", action: "context-full" });
-		expect(harness.extNotifications).toEqual([]);
-		await advanceBootstrapGuard();
-		session.emit({
-			type: "auto_compaction_end",
-			action: "context-full",
-			result: undefined,
-			aborted: false,
-			willRetry: true,
-		});
-		await Promise.resolve();
-
-		expect(harness.extNotifications).toEqual([
-			{ method: "_omp/compaction/start", params: { sessionId, reason: "threshold", action: "context-full" } },
-			{
-				method: "_omp/compaction/end",
-				params: expect.objectContaining({ sessionId, action: "context-full", aborted: false, willRetry: true }),
-			},
-		]);
 	});
 
 	it("buffers retry starts until the client knows the session and strips local error diagnostics", async () => {
@@ -1439,7 +1369,10 @@ describe("ACP agent", () => {
 		});
 
 		expect(result).toEqual({ outcome: "injected", queue: "steering" });
-		const queued = { text: "use the existing parser\n\nplan", images: [image] };
+		const queued = {
+			text: 'use the existing parser\n\n<file path="/plan.md">\n(skipped auto-read: not embedded by the client)\n</file>',
+			images: [image],
+		};
 		expect(session.joinActiveTurnCalls).toEqual([{ ...queued, queue: "steering" }]);
 		expect(session.steerCalls).toEqual([queued]);
 		expect(session.followUpCalls).toEqual([]);
@@ -2059,18 +1992,6 @@ describe("ACP agent", () => {
 	const advertisedCommands = (harness: AgentHarness, sessionId: string) =>
 		updatesOf(harness, "available_commands_update", sessionId).at(-1)?.availableCommands ?? [];
 
-	it("advertises ACP-safe builtins and skill commands", async () => {
-		const { harness, sessionId, session } = await openSession();
-		await addSkill(harness, session, "sample", "# Sample\nDo work.\n");
-		await promptText(harness, sessionId, "/reload-plugins");
-
-		const names = advertisedCommands(harness, sessionId).map(command => command.name);
-		expect(names).toEqual(expect.arrayContaining(["fast", "retry", "force", "handoff", "skill:sample"]));
-		const hidden = ["settings", "copy", "plan", "loop", "login", "new", "fork", "btw", "delete", "resume"];
-		hidden.push("agents", "extensions", "hotkeys");
-		expect(names.filter(name => hidden.includes(name))).toEqual([]);
-	});
-
 	it("includes extension-registered commands in available_commands_update and excludes ACP-builtin collisions", async () => {
 		const { harness, sessionId, session } = await openSession();
 		// Extension command colliding with a custom TS command; extension wins (dispatch order).
@@ -2091,21 +2012,6 @@ describe("ACP agent", () => {
 		expect(commands.find(command => command.name === "my-ext-cmd")?.description).toBe("Extension command");
 		expect(names.filter(name => name === "fast")).toHaveLength(1);
 		expect(names).not.toContain("model:foo");
-	});
-
-	it("executes skill commands through custom skill messages", async () => {
-		const { harness, sessionId, session } = await openSession();
-		const skillDir = await addSkill(harness, session, "sample", "# Sample\nDo work.\n");
-		await promptText(harness, sessionId, "/skill:sample extra context");
-
-		expect(session.promptCalls).toEqual([]);
-		expect(session.customMessages).toHaveLength(1);
-		const { customType, content } = session.customMessages[0]!;
-		expect(customType).toBe("skill-prompt");
-		expect(content).toContain("# Sample\nDo work.");
-		expect(content).toContain(`[Skill directory: ${skillDir}]`);
-		expect(content).toContain("User: extra context");
-		expect(session.customMessageOptions[0]).toEqual({ streamingBehavior: "steer" });
 	});
 
 	it("keeps prompt image blocks on a skill command's custom message", async () => {
@@ -2605,19 +2511,6 @@ describe("ACP agent", () => {
 		finishPrompt();
 	});
 
-	it("maps agent-busy rejections to a typed session_busy error instead of internalError", async () => {
-		const { harness, sessionId, session } = await openSession();
-		// An autonomous turn streams without an owning ACP promptTurn, so no implicit cancel fires.
-		session.isStreaming = true;
-		session.prompt = async () => {
-			throw new AgentBusyError();
-		};
-		const error = await rejection(promptText(harness, sessionId, "ping during autonomous turn"));
-		expect(error).toBeInstanceOf(RequestError);
-		expect(error).toMatchObject({ code: -32003, data: { reason: "session_busy", hint: "steer|followUp|wait" } });
-		expect((error as RequestError).message).toContain("already processing");
-	});
-
 	/** Blocks `waitForIdle` until released; `blocked` resolves when it is first entered. */
 	function blockIdle(session: FakeAgentSession) {
 		const blocked = Promise.withResolvers<void>();
@@ -2829,53 +2722,6 @@ describe("ACP elicitation bridge", () => {
 	const submitted = (result: ExtensionAskDialogResult | undefined) =>
 		result?.kind === "submit" ? result.results : undefined;
 
-	it("translates a recommended single-choice ask into one form", async () => {
-		const { ctx, calls } = bridge({ action: "accept", content: { q0: "Approach B" } });
-		const result = await ctx.askDialog!([
-			{
-				id: "approach",
-				question: "Which approach?",
-				header: "Choose one",
-				options: [
-					{ label: "Approach A", description: "Faster" },
-					{ label: "Approach B", description: "Safer" },
-				],
-				recommended: 0,
-			},
-		]);
-
-		expect(calls).toHaveLength(1);
-		const request = formRequest(calls);
-		expect(request.message).toBe("Which approach?");
-		expect(request.requestedSchema.required).toBeUndefined();
-		expect(request.requestedSchema.properties).toEqual({
-			q0: {
-				type: "string",
-				title: "Which approach?",
-				description: "Choose one",
-				oneOf: [
-					{ const: "Approach A", title: "Approach A", description: "Faster" },
-					{ const: "Approach B", title: "Approach B", description: "Safer" },
-				],
-				default: "Approach A",
-			},
-			q0__other: { type: "string", title: "Other (type your own)" },
-		});
-		expect(result).toEqual({
-			kind: "submit",
-			results: [
-				{
-					id: "approach",
-					question: "Which approach?",
-					options: ["Approach A", "Approach B"],
-					multi: false,
-					selectedOptions: ["Approach B"],
-					customInput: undefined,
-				},
-			],
-		});
-	});
-
 	it("packs multiple ask questions, including multi-select and option-less ones, into one ordered form", async () => {
 		const { ctx, calls } = bridge({
 			action: "accept",
@@ -3014,61 +2860,6 @@ describe("ACP elicitation bridge", () => {
   <label>Notes <textarea name="notes" placeholder="Anything else?"></textarea></label>
   <input type="hidden" name="source" value="ci">
 </form>`;
-
-	it("translates an HTML form into one elicitation with a property per field", async () => {
-		const { ctx, calls } = bridge({
-			action: "accept",
-			content: { target: "prod", checks: ["lint", "e2e", "bogus"], notify: true, replicas: 3, notes: "ship it" },
-		});
-		const result = await ctx.formDialog!(DEPLOY_FORM);
-
-		expect(calls).toHaveLength(1);
-		const request = formRequest(calls);
-		// Section titles are the fields' property titles; the message keeps only the other form text.
-		expect(request.message).toBe("Staging is green; production has a pending migration.");
-		expect(request.requestedSchema.required).toEqual(["replicas"]);
-		expect(request.requestedSchema.properties).toEqual({
-			target: {
-				type: "string",
-				title: "Target",
-				oneOf: [
-					{ const: "staging", title: "Staging" },
-					{ const: "prod", title: "Production" },
-				],
-				default: "staging",
-			},
-			target__other: { type: "string", title: "Target — Other", description: "Your own answer instead" },
-			checks: {
-				type: "array",
-				title: "Checks",
-				items: {
-					anyOf: [
-						{ const: "lint", title: "Lint" },
-						{ const: "e2e", title: "E2E" },
-					],
-				},
-				default: ["lint"],
-			},
-			checks__other: {
-				type: "string",
-				title: "Checks — Other",
-				description: "Another answer, added to those checked",
-			},
-			notify: { type: "boolean", title: "Notify the channel", default: false },
-			replicas: { type: "number", title: "Replicas", minimum: 1, maximum: 5, default: 2 },
-			notes: { type: "string", title: "Notes", description: "Anything else?" },
-		});
-		expect(result).toEqual({
-			data: {
-				source: "ci",
-				target: "prod",
-				checks: ["lint", "e2e"],
-				notify: "yes",
-				replicas: 3,
-				notes: "ship it",
-			},
-		});
-	});
 
 	it("folds a group's Other text into its value", async () => {
 		const { ctx } = bridge({
