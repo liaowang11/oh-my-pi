@@ -3202,6 +3202,9 @@ export class AcpAgent implements Agent {
 			// the snapshot exit restores.
 			await this.#restoreVibeMode(record);
 			this.#enableIdleMaintenance(record);
+			// Fork: send `/schedule`d prompts when due, as the TUI does; they arrive as autonomous turns.
+			// Optional only for upstream's ACP test doubles, which model no scheduler.
+			session.scheduledPrompts?.start();
 			this.#sessions.set(record.protocolSessionId, record);
 			return record;
 		} catch (error) {
@@ -6630,6 +6633,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #disposeSessionRecord(record: ManagedSessionRecord, reason?: postmortem.Reason): Promise<void> {
+		record.session.scheduledPrompts?.stop();
 		record.lifetimeUnsubscribe?.();
 		record.commandMetadataUnsubscribe?.();
 		try {
