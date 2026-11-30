@@ -134,6 +134,36 @@ async function handleScheduleTui(command: ParsedSlashCommand, runtime: TuiSlashC
 	ctx.showStatus(formatScheduledConfirmation(prompt, Date.now()));
 }
 
+/**
+ * `/schedule` from ACP (fork): the same list, cancel and schedule as the TUI, answered as text.
+ * ACP has no editor draft to keep, so an unschedulable prompt is reported and dropped.
+ */
+async function handleScheduleAcp(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<void> {
+	const scheduler = runtime.session.scheduledPrompts;
+	const parsed = parseScheduleCommand(command.args);
+	if (parsed.kind === "list") {
+		await runtime.output(formatScheduledList(scheduler.prompts, Date.now()));
+		return;
+	}
+	if (parsed.kind === "cancel") {
+		await runtime.output(scheduleCancelReply(parsed.target, scheduler));
+		return;
+	}
+	if (!parsed.text) {
+		await runtime.output(`Write the prompt after the time, on the same or following lines. ${SCHEDULE_USAGE}`);
+		return;
+	}
+	const when = await resolveScheduleWhen(parsed.when, Date.now(), () =>
+		runtime.session.resolveRateLimitResetAt(AbortSignal.timeout(SCHEDULE_RESET_LOOKUP_MS)),
+	);
+	if ("message" in when) {
+		await runtime.output(when.message);
+		return;
+	}
+	const prompt = scheduler.add(parsed.text, when.dueAt);
+	await runtime.output(formatScheduledConfirmation(prompt, Date.now()));
+}
+
 /** `/usage reset [target]`: list saved rate-limit resets, or spend the one `arg` names. */
 async function usageResetReply(arg: string, session: AgentSession): Promise<string> {
 	let accounts: ResetUsageAccount[];
@@ -426,6 +456,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		name: "schedule",
 		icon: "history",
 		description: "Send a prompt later: after a duration, at a time, or when the rate limit resets",
+		acpInputHint: `${SCHEDULE_INPUT_HINT} | list | cancel <id>|all`,
 		subcommands: subcommands({
 			list: "List scheduled prompts",
 			cancel: ["Cancel a scheduled prompt", "<id>|all"],
@@ -436,6 +467,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const count = runtime.ctx.session.scheduledPrompts.prompts.length;
 			return count === 0 ? undefined : `Scheduled: ${count}`;
 		},
+		handleAcp: handleScheduleAcp,
 		handleTui: handleScheduleTui,
 	},
 	{
