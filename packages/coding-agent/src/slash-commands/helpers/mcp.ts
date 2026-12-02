@@ -424,8 +424,9 @@ async function dispatchMcp(verb: string, rest: string, runtime: SlashCommandRunt
 		case "add":
 			return handleAddCommand(rest, runtime);
 		case "reload":
+			await runtime.reloadMcpServers?.();
 			await runtime.refreshCommands();
-			await runtime.output("MCP runtime reload requested.");
+			await runtime.output(runtime.reloadMcpServers ? "MCP servers reloaded." : "MCP runtime reload requested.");
 			return;
 		case "list":
 			return handleListCommand(runtime);
