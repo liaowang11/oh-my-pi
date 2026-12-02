@@ -2290,15 +2290,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * would park (everything under a pooled contract, peer messages under a wake hold), then the
 	 * queued background deliveries.
 	 */
-	#foldIdleDeliveriesIntoPrompt(): void {
+	#foldIdleDeliveriesIntoPrompt(): AgentMessage[] {
 		const wakes = this.#irc.drainIdleWakes();
+		// Fork: the IRC wakes the prompt takes along ride its own messages instead of entering history
+		// now, so a prompt whose setup aborts before dispatch hands them back to wake a turn of their own
+		// ({@link #returnFoldedIrcWakes}) rather than leaving them recorded with nothing to answer them.
+		let folded: AgentMessage[] = [];
 		if (this.#workPoolYieldItems.length > 0) this.#irc.queueDeferredWake(wakes);
-		else this.#irc.queueAside(this.#parkHeldPeerWakes(wakes));
+		else folded = this.#parkHeldPeerWakes(wakes);
 		this.#irc.flushPending();
 		const delivery = this.yieldQueue.takeIdle();
-		if (delivery.messages.length === 0) return;
+		if (delivery.messages.length === 0) return folded;
 		this.#recordWithoutTurn(this.#withPreludeGuide(delivery.messages));
 		delivery.commit();
+		return folded;
+	}
+
+	/** Fork: a prompt that took IRC wakes along but never dispatched gives them back; they wake once
+	 *  admitted input settles, like any stranded aside. Dropped with a transcript that was replaced. */
+	#returnFoldedIrcWakes(records: AgentMessage[], sessionGeneration: number): void {
+		if (records.length === 0) return;
+		if (this.#sessionGeneration !== sessionGeneration || this.#isDisposed) {
+			for (const record of records) this.#irc.remoteEnteredContext(record);
+			return;
+		}
+		this.#irc.queueAside(records);
+		void this.waitForAdmittedSubmissions().then(() => this.#resumeStrandedIrcAsides());
 	}
 
 	/** A background job may have made a prelude's first call: its guide rides the job's delivery. */
@@ -11775,6 +11792,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSequence++;
 		const setupAbort = new AbortController();
 		this.#promptSetupAbortController = setupAbort;
+		// Fork: IRC wakes this prompt takes along until it dispatches (see #foldIdleDeliveriesIntoPrompt).
+		let foldedIrcWakes: AgentMessage[] = [];
+		const foldSessionGeneration = this.#sessionGeneration;
 		try {
 			options?.onPromptAdmitted?.();
 			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
@@ -11806,7 +11826,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#flushExcludedRows();
 			// This turn carries the assignment: IRC asides parked for it fold in ahead of the message.
 			this.#ircAwaitingAssignment = false;
-			this.#foldIdleDeliveriesIntoPrompt();
+			foldedIrcWakes = this.#foldIdleDeliveriesIntoPrompt();
 
 			this.#todo.resetCycle();
 			this.#resetPromptMaintenanceState();
@@ -11848,7 +11868,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#prewalk.armPlanYoloIfNeeded();
 
 			// Build messages array (session context, eager todo prelude, then active prompt message)
-			const messages: AgentMessage[] = [];
+			// Fork: IRC wakes folded above lead, where recording them at the fold would have put them.
+			const messages: AgentMessage[] = [...foldedIrcWakes];
 			const planReferenceMessage = await this.#buildPlanReferenceMessage?.();
 			if (planReferenceMessage) {
 				messages.push(planReferenceMessage);
@@ -12087,6 +12108,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (planReferenceMessage) {
 				this.#planReferenceSent = true;
 			}
+			foldedIrcWakes = [];
 			try {
 				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
 					// `agent.prompt` claims streaming synchronously before its
@@ -12106,6 +12128,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return true;
 		} finally {
+			this.#returnFoldedIrcWakes(foldedIrcWakes, foldSessionGeneration);
 			// The per-turn before_agent_start override lives only for this turn.
 			this.#tools.clearTurnSystemPromptOverride();
 			this.#usagePreflightReadyForNextModelCall = false;
