@@ -658,6 +658,19 @@ export const cfgAcpRenderEmbeds = register({
 	},
 });
 
+export const cfgAcpDiscoverMcp = register({
+	id: "acp.discoverMcp",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "ACP: Discover On-Disk MCP Servers",
+		description:
+			"Discover project and user MCP server configs in ACP sessions in addition to client-declared servers",
+	},
+});
+
 export const cfgTuiAutoGraph = register({
 	id: "tui.autoGraph",
 	type: "enum",
