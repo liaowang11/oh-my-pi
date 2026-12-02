@@ -218,7 +218,7 @@ import { type BashResult, drainAbortedShells, releaseShellSessions } from "../ex
 import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool } from "../extensibility/custom-tools/types";
-import type { MCPLoadResult } from "../mcp";
+import type { MCPLoadResult, MCPManagerApi } from "../mcp";
 import type {
 	ExtensionCommandContext,
 	ExtensionRunner,
@@ -1751,6 +1751,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#getEvalPreludes: (() => readonly EvalPreludeDefinition[]) | undefined;
 	#reconcileBrowserMcpFilter: AgentSessionConfig["reconcileBrowserMcpFilter"];
 	#setMcpServerInstructionsSource: AgentSessionConfig["setMcpServerInstructionsSource"];
+	#setHostMcpManager: AgentSessionConfig["setHostMcpManager"];
 	#mcpNamespaces: MCPEvalNamespaceCatalog | undefined;
 	#promptSkillsSource: readonly Skill[] | undefined;
 	#promptSkills: readonly Skill[] = [];
@@ -3222,6 +3223,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#getEvalPreludes = config.getEvalPreludes;
 		this.#reconcileBrowserMcpFilter = config.reconcileBrowserMcpFilter;
 		this.#setMcpServerInstructionsSource = config.setMcpServerInstructionsSource;
+		this.#setHostMcpManager = config.setHostMcpManager;
 		this.#customCommands = config.customCommands ?? [];
 		const recoveryHost: TurnRecoveryHost = {
 			agent: this.agent,
@@ -10308,6 +10310,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	setMcpServerInstructionsSource(source: (() => Map<string, string> | undefined) | undefined): void {
 		this.#setMcpServerInstructionsSource?.(source);
+	}
+
+	/**
+	 * Installs or clears a host-owned MCP manager (ACP per-session `MCPManager`)
+	 * so `ToolSession.mcpManager`, `mcp://`, `skill://`, eval namespace resource
+	 * catalogs, and `mcp.shared` follow the session's live host connections.
+	 */
+	setHostMcpManager(manager: MCPManagerApi | undefined): void {
+		this.#setHostMcpManager?.(manager);
 	}
 
 	/** Makes turns start or join MCP discovery, with a bounded wait before building their system prompt. */
