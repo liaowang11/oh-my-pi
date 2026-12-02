@@ -62,6 +62,8 @@ import {
 import { normalizePathForComparison } from "@oh-my-pi/pi-utils/dirs";
 import { AsyncJobManager } from "../../async/job-manager";
 import { disableProvider, enableProvider } from "../../capability";
+import { clearCache as clearFsCache } from "../../capability/fs";
+import type { SourceMeta } from "../../capability/types";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
 import { formatModelStringWithRouting, resolveExactModelIdentity } from "../../config/model-resolver";
 import {
@@ -84,7 +86,6 @@ import { runExtensionCompact } from "../../extensibility/extensions/compact-hand
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { parseSkillInvocation } from "../../extensibility/skills";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
-import { loadAllMCPConfigs } from "../../mcp/config";
 import {
 	completeExitingGoal,
 	GOAL_CONTINUATION_MESSAGE_TYPE,
@@ -94,7 +95,9 @@ import {
 } from "../../goals/mode";
 import { cfgGoalContinuationModes } from "../../goals/settings";
 import { goalContinuationActivity } from "../../goals/state";
-import { MCPManager } from "../../mcp/manager";
+import { loadAllMCPConfigs, shouldFilterBrowserMCPForPrelude } from "../../mcp/config";
+import { type MCPLoadResult, MCPManager } from "../../mcp/manager";
+import { resolveMCPTransformContext } from "../../mcp/transforms";
 import { claimSessionName } from "../../messaging/names";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { MCPServerConfig } from "../../mcp/types";
@@ -266,15 +269,18 @@ import {
 	cfgMcpAcpServers,
 	cfgMcpAllowedServers,
 	cfgMcpEnableProjectConfig,
+	cfgMcpIdleStopMinutes,
 	cfgMcpStartupTimeoutMs,
 } from "../../mcp/settings";
 import { cfgPlanEnabled } from "../../plan-mode/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { extensionTheme } from "../../ui/extensions/render-output";
 import { cfgSessionWorktreeScope } from "../../session/settings";
+import { cfgBrowserEnabled } from "../../tools/browser/settings";
 import { predictNextMessages } from "../controllers/composer-prediction-controller";
 import { LoopModeState } from "../loop-mode";
 import {
+	cfgAcpDiscoverMcp,
 	cfgComposerPredictionAlternatives,
 	cfgComposerPredictions,
 	cfgComposerPredictionTimeoutMs,
@@ -668,6 +674,7 @@ type ManagedSessionRecord = {
 	session: AgentSession;
 	setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined;
 	mcpManager: MCPManager | undefined;
+	clientMcpServers: McpServer[];
 	// Ordered queue of MCP tool refreshes for this record. Rebuilt per
 	// `#configureMcpServers` call; drained on reconfigure so a stale in-flight
 	// refresh can never land after a newer configuration's tools.
@@ -814,15 +821,8 @@ type MCPConfigMap = {
 	[name: string]: MCPServerConfig;
 };
 
-type MCPSource = {
-	provider: string;
-	providerName: string;
-	path: string;
-	level: "project";
-};
-
 type MCPSourceMap = {
-	[name: string]: MCPSource;
+	[name: string]: SourceMeta;
 };
 
 type AcpSessionHandle = {
@@ -2281,6 +2281,10 @@ export class AcpAgent implements Agent {
 			// ACP-declared servers (`session/new` `mcpServers`) live in this
 			// manager, in no writable config file; `/mcp` lookups must consult it.
 			mcpManager: record.mcpManager,
+			reloadMcpServers: async () => {
+				await this.#configureMcpServers(record, record.clientMcpServers, { clearCache: true });
+				await this.#flushPendingMcpStartupChunks(record);
+			},
 			keepTurnOpenUntilIdle: async () => {
 				await record.session.waitForIdle();
 				// `AgentSession.#emit()` does not await listeners, so the retried
@@ -3178,6 +3182,7 @@ export class AcpAgent implements Agent {
 			session,
 			setToolUIContext,
 			mcpManager: undefined,
+			clientMcpServers: [],
 			mcpRefreshChain: undefined,
 			pendingMcpStartupChunks: [],
 			prePlanModel: undefined,
@@ -5448,21 +5453,7 @@ export class AcpAgent implements Agent {
 		// MCP startup failures queued by `#configureMcpServers` flush here,
 		// behind the bootstrap race guard, so the client can finally attribute
 		// them to a session it knows.
-		for (const { name, message, oauthCapable } of record.pendingMcpStartupChunks.splice(0)) {
-			const recovery = oauthCapable
-				? `until it is reauthorized (/mcp reauth ${name}) or the client restarts the session`
-				: "until the client restarts the session";
-			await this.#connection.sessionUpdate({
-				sessionId,
-				update: {
-					sessionUpdate: "agent_message_chunk",
-					content: {
-						type: "text",
-						text: `MCP server "${name}" failed to connect: ${message}. Its tools are unavailable ${recovery}.`,
-					},
-				},
-			});
-		}
+		await this.#flushPendingMcpStartupChunks(record);
 		await this.#connection.sessionUpdate({
 			sessionId,
 			update: {
@@ -5474,6 +5465,24 @@ export class AcpAgent implements Agent {
 		await this.#pushUsageUpdate(record);
 		const goal = record.session.getGoalModeState()?.goal;
 		if (goal) await this.#pushGoalUpdate(record, goal);
+	}
+
+	async #flushPendingMcpStartupChunks(record: ManagedSessionRecord): Promise<void> {
+		for (const { name, message, oauthCapable } of record.pendingMcpStartupChunks.splice(0)) {
+			const recovery = oauthCapable
+				? `until it is reauthorized (/mcp reauth ${name}) or the client restarts the session`
+				: "until the client restarts the session";
+			await this.#connection.sessionUpdate({
+				sessionId: record.protocolSessionId,
+				update: {
+					sessionUpdate: "agent_message_chunk",
+					content: {
+						type: "text",
+						text: `MCP server "${name}" failed to connect: ${message}. Its tools are unavailable ${recovery}.`,
+					},
+				},
+			});
+		}
 	}
 
 	async #emitAvailableCommandsUpdate(record: ManagedSessionRecord): Promise<void> {
@@ -6364,7 +6373,12 @@ export class AcpAgent implements Agent {
 		record.extensionsConfigured = true;
 	}
 
-	async #configureMcpServers(record: ManagedSessionRecord, servers: McpServer[]): Promise<void> {
+	async #configureMcpServers(
+		record: ManagedSessionRecord,
+		servers: McpServer[],
+		options?: { clearCache?: boolean },
+	): Promise<void> {
+		record.clientMcpServers = [...servers];
 		if (record.mcpManager) {
 			await record.mcpManager.disconnectAll();
 		}
@@ -6373,26 +6387,60 @@ export class AcpAgent implements Agent {
 		// stale tool set after this reconfiguration installs the new one.
 		await record.mcpRefreshChain;
 		record.mcpRefreshChain = undefined;
+		record.mcpManager = undefined;
+		record.session.setHostMcpManager?.(undefined);
+
+		const cwd = record.session.sessionManager.getCwd();
+		const settings = record.session.settings;
 		const configs: MCPConfigMap = {};
 		const sources: MCPSourceMap = {};
-		// `mcp.acpServers` opts named on-disk servers into ACP sessions for hosts that cannot pass
-		// them (#16783). Normal discovery resolves them, so `enabled: false`, `disabledServers` and
-		// `mcp.enableProjectConfig` still apply; a client-declared server of the same name wins below.
-		// The session's own allow-list (`mcp.allowedServers`, `--only-mcp`) still bounds them.
-		const allowed = cfgMcpAllowedServers.get(record.session.settings);
-		const acpServerNames = cfgMcpAcpServers
-			.get(record.session.settings)
-			.filter(name => allowed.length === 0 || allowed.includes(name));
-		if (acpServerNames.length > 0) {
-			const discovered = await loadAllMCPConfigs(record.session.sessionManager.getCwd(), {
-				enableProjectConfig: cfgMcpEnableProjectConfig.get(record.session.settings),
-				allowedServers: acpServerNames,
-				// A server named here is wanted as MCP: never swap it for the native Exa integration.
-				filterExa: false,
-			});
-			Object.assign(configs, discovered.configs);
-			Object.assign(sources, discovered.sources);
+		// The session's own allow-list (`mcp.allowedServers`, `--only-mcp`) bounds on-disk servers.
+		const allowed = cfgMcpAllowedServers.get(settings);
+
+		if (cfgAcpDiscoverMcp.get(settings)) {
+			try {
+				if (options?.clearCache) clearFsCache();
+				const evalActive = record.session.getActiveToolNames?.().includes("eval") ?? false;
+				const evalRegistered = record.session.getAllToolNames?.().includes("eval") ?? evalActive;
+				const loaded = await loadAllMCPConfigs(cwd, {
+					enableProjectConfig: cfgMcpEnableProjectConfig.get(settings),
+					allowedServers: allowed,
+					filterExa: true,
+					filterBrowser: shouldFilterBrowserMCPForPrelude({
+						restrictToolNames: false,
+						browserEnabled: cfgBrowserEnabled.get(settings),
+						evalRegistered,
+						evalActive,
+					}),
+					builtinTransforms: resolveMCPTransformContext(settings, { evalActive: evalRegistered && evalActive }),
+				});
+				Object.assign(configs, loaded.configs);
+				Object.assign(sources, loaded.sources);
+			} catch (error) {
+				logger.warn("ACP MCP config discovery failed", {
+					cwd,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		} else {
+			// `mcp.acpServers` opts named on-disk servers into ACP sessions for hosts that cannot pass
+			// them (#16783). Normal discovery resolves them, so `enabled: false`, `disabledServers` and
+			// `mcp.enableProjectConfig` still apply; a client-declared server of the same name wins below.
+			const acpServerNames = cfgMcpAcpServers
+				.get(settings)
+				.filter(name => allowed.length === 0 || allowed.includes(name));
+			if (acpServerNames.length > 0) {
+				const discovered = await loadAllMCPConfigs(cwd, {
+					enableProjectConfig: cfgMcpEnableProjectConfig.get(settings),
+					allowedServers: acpServerNames,
+					// A server named here is wanted as MCP: never swap it for the native Exa integration.
+					filterExa: false,
+				});
+				Object.assign(configs, discovered.configs);
+				Object.assign(sources, discovered.sources);
+			}
 		}
+
 		for (const server of servers) {
 			configs[server.name] = this.#toMcpConfig(server);
 			sources[server.name] = {
@@ -6402,13 +6450,13 @@ export class AcpAgent implements Agent {
 				level: "project",
 			};
 		}
+
 		if (Object.keys(configs).length === 0) {
-			record.mcpManager = undefined;
 			await record.session.refreshMCPTools([]);
 			return;
 		}
 
-		const manager = new MCPManager(record.session.sessionManager.getCwd());
+		const manager = new MCPManager(cwd, undefined, cfgMcpIdleStopMinutes.get(settings) * 60_000);
 		// `/mcp reauth` writes url-keyed credential rows; without the session's
 		// auth storage the manager cannot resolve them on reconnect and a
 		// successful reauthorization would leave the live server disconnected.
@@ -6439,14 +6487,22 @@ export class AcpAgent implements Agent {
 			// Failures are logged once via the stored chain's catch above.
 			enqueueMcpToolsRefresh().catch(() => {});
 		});
-		// Honor the user's startup window like the interactive path does
-		// (`sdk.ts`); `OMP_MCP_STARTUP_TIMEOUT_MS` still takes precedence.
-		const result = await manager.connectServers(
-			configs,
-			sources,
-			undefined,
-			cfgMcpStartupTimeoutMs.get(record.session.settings),
-		);
+
+		// Install before connecting so `mcp.shared` and `MCPEvalNamespaceCatalog`
+		// see the live manager immediately.
+		record.session.setHostMcpManager?.(manager);
+		let result: MCPLoadResult;
+		try {
+			// Honor the user's startup window like the interactive path does
+			// (`sdk.ts`); `OMP_MCP_STARTUP_TIMEOUT_MS` still takes precedence.
+			result = await manager.connectServers(configs, sources, undefined, cfgMcpStartupTimeoutMs.get(settings));
+		} catch (error) {
+			if (record.mcpManager !== manager) {
+				record.session.setHostMcpManager?.(undefined);
+				await manager.disconnectAll().catch(() => {});
+			}
+			throw error;
+		}
 		// A client-declared server whose initial connect fails (e.g. an expired
 		// client-owned bearer answering 401 inside the startup window) must not
 		// abort session creation: the record keeps the manager with the failed
@@ -6562,6 +6618,7 @@ export class AcpAgent implements Agent {
 			}
 			record.mcpManager = undefined;
 		}
+		record.session.setHostMcpManager?.(undefined);
 		try {
 			await record.session.dispose({ reason });
 		} catch (error) {

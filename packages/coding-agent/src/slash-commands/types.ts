@@ -104,6 +104,8 @@ export interface SlashCommandRuntime {
 	) => Promise<"connected" | "connecting" | "disconnected" | undefined>;
 	/** The host's live MCP manager (ACP keeps one for client-declared servers that live in no config file). */
 	mcpManager?: MCPManager | undefined;
+	/** Re-discovers and reconnects host-managed MCP servers (`/mcp reload`), keeping client-declared entries. */
+	reloadMcpServers?: () => Promise<void>;
 	/** The session's `/loop` state; provided only by the ACP host, which runs the iterations. */
 	loop?: LoopModeState;
 	/** ACP host mode switch; absent from the RPC text-command host. */

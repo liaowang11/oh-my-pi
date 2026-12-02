@@ -3293,6 +3293,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			disposeCallbacks.add(sharedMcp.release);
 			startupCleanup.defer(sharedMcp.release);
 		}
+		let hostMcpManager: MCPManagerApi | undefined;
+		const syncSharedMcp = (): void => {
+			sharedMcp?.set(
+				!restrictToolNames && (enableMCP || hostMcpManager !== undefined) && cfgMcpShared.get(settings),
+			);
+		};
 		const mcpIdleStopMs = cfgMcpIdleStopMinutes.get(settings) * 60_000;
 		let mcpManager: MCPManagerApi | undefined = enableMCP ? options.mcpManager : undefined;
 		// A subagent worker thread never connects MCP servers itself: it reuses the main thread's manager.
@@ -4651,17 +4657,25 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Cursor's resource frames ask what THIS client's servers advertise; only
 		// live connections have any. Built once: the advisor bridges answer from
 		// the same connections the primary does.
-		const cursorMcpResources: CursorMcpResourceAdapter | undefined = mcpManager && {
-			serverNames: () => mcpManager.getConnectedServers(),
-			getServerResources: async name => {
-				// The manager registers a server's tools before its background
-				// resource load finishes, so a frame arriving in that window
-				// would read an empty cache and report "advertises nothing".
-				await mcpManager.ensureServerResources(name);
-				return mcpManager.getServerResources(name);
-			},
-			readServerResource: (name, uri) => mcpManager.readServerResource(name, uri),
-		};
+		const cursorMcpResources: CursorMcpResourceAdapter | undefined = !restrictToolNames
+			? {
+					serverNames: () => toolSession.mcpManager?.getConnectedServers() ?? [],
+					getServerResources: async name => {
+						const activeMcpManager = toolSession.mcpManager;
+						if (!activeMcpManager) return undefined;
+						// The manager registers a server's tools before its background
+						// resource load finishes, so a frame arriving in that window
+						// would read an empty cache and report "advertises nothing".
+						await activeMcpManager.ensureServerResources(name);
+						return activeMcpManager.getServerResources(name);
+					},
+					readServerResource: async (name, uri) => {
+						const activeMcpManager = toolSession.mcpManager;
+						if (!activeMcpManager) return undefined;
+						return await activeMcpManager.readServerResource(name, uri);
+					},
+				}
+			: undefined;
 		const cursorExecHandlers = async () => {
 			const [{ CursorExecHandlers }, { createBridgeEditTool, createBridgeGrepFactory }] = await Promise.all([
 				import("./cursor"),
@@ -6126,6 +6140,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			setMcpServerInstructionsSource: source => {
 				hostMcpServerInstructions = source;
 			},
+			setHostMcpManager: manager => {
+				hostMcpManager = manager;
+				toolSession.mcpManager = manager ?? mcpManager;
+				if (!restrictToolNames) toolSession.enableMCP = enableMCP || manager !== undefined;
+				syncSharedMcp();
+			},
 			disconnectOwnedMcpManager: ownedMcpManager ? () => ownedMcpManager.disconnectAll() : undefined,
 			reloadOwnedMcpServers,
 			ttsrManager,
@@ -6795,7 +6815,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// Re-applied live on `mcp.shared` changes; attached servers stay where they
 		// are until they are reconnected.
-		if (sharedMcp && enableMCP) cfgMcpShared.listen(session, shared => sharedMcp.set(shared));
+		if (sharedMcp) cfgMcpShared.listen(session, () => syncSharedMcp());
 
 		// Start LSP warmup in the background so startup does not block on language server initialization.
 		// With `lsp.lazy` (the default) the warmup is skipped: recognized servers are still discovered and
