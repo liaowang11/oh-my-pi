@@ -2650,7 +2650,6 @@ export class Composer {
 		}
 		if (this.#backslashSubmit(key)) return true;
 		if (this.#dismissPendingCompactionOnKey(key, bindings)) return true;
-		if (this.#handleKill(key, bindings)) return true;
 		if (!vim && bindings.matches(key, "tui.editor.redo")) {
 			this.#stepHistory("redo");
 			return true;
@@ -2671,6 +2670,8 @@ export class Composer {
 				return true;
 		}
 		// A scope that lists nothing has no row to move to or accept: its other keys are the draft's.
+		// Select navigation runs before kill-line so a shared chord (Ctrl+K = select.up +
+		// deleteToLineEnd) moves the popup instead of wiping the draft.
 		if (open && open.items.length > 0) {
 			// Shift+Left/Right steps thinking effort on a highlighted model row.
 			if (open.mention && (key.id === "shift+left" || key.id === "shift+right")) {
@@ -2687,17 +2688,16 @@ export class Composer {
 				}
 			}
 			const count = open.items.length;
-			let selected: number;
+			let selected: number | undefined;
 			if (completionNav === "prev") selected = (open.selected + count - 1) % count;
 			else if (completionNav === "next") selected = (open.selected + 1) % count;
 			else if (completionNav === "pagePrev") selected = Math.max(0, open.selected - this.#autocompleteMaxVisible());
 			else if (completionNav === "pageNext")
 				selected = Math.min(count - 1, open.selected + this.#autocompleteMaxVisible());
-			else {
-				if (submit || key.raw === "\n") {
-					this.#accept(open, "enter");
-					return true;
-				}
+			else if (submit || key.raw === "\n") {
+				this.#accept(open, "enter");
+				return true;
+			} else {
 				const atEnd =
 					right &&
 					open.items[open.selected]?.inlineAction?.accept !== "pick" &&
@@ -2706,11 +2706,14 @@ export class Composer {
 					this.#accept(open, "complete");
 					return true;
 				}
-				return false;
 			}
-			this.#completion.set({ ...open, selected, chosen: true, effortOverride: undefined });
-			return true;
+			if (selected !== undefined) {
+				this.#completion.set({ ...open, selected, chosen: true, effortOverride: undefined });
+				return true;
+			}
 		}
+		// Kill-line / yank after popup navigation so remapped select chords keep working.
+		if (this.#handleKill(key, bindings)) return true;
 		if (submit && key.raw !== "\n") {
 			this.submit();
 			return true;
