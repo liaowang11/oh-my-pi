@@ -423,6 +423,26 @@ describe("Enter on a command completion", () => {
 			expect(sent).toEqual([]);
 		}));
 
+	test("Ctrl+K remapped to select.up moves the popup instead of killing the draft", () =>
+		withKeybindings({ "tui.select.up": ["up", "ctrl+k"] }, async () => {
+			const { composer, type, sent } = make({
+				autocomplete: provider(["one", "two", "three"].map(value => ({ value }))),
+			});
+			type("/");
+			await settle();
+			expect(composer.completing()).toBe(true);
+			type("\x0b", "\t"); // Ctrl+K wraps to the last row, Tab accepts it.
+			expect(composer.text()).toBe("/three ");
+			expect(sent).toEqual([]);
+		}));
+
+	test("Ctrl+K still kills to line end when no completion popup is open", () =>
+		withKeybindings({ "tui.select.up": ["up", "ctrl+k"] }, async () => {
+			const { composer, type } = make({ text: "keep rest" });
+			type("\x01", "\x0b"); // Home, then Ctrl+K.
+			expect(composer.text()).toBe("");
+		}));
+
 	test("Tab never replaces text with a result from before the latest edit", async () => {
 		const { promise, resolve } = Promise.withResolvers<null>();
 		const source = provider([{ value: "settings" }]);
