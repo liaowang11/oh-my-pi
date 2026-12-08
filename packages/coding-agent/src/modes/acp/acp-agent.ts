@@ -6652,6 +6652,14 @@ export class AcpAgent implements Agent {
 					try {
 						record.closedError ??= RequestError.resourceNotFound(sessionId);
 						await this.#cancelPromptForClose(record, abortReason);
+						// A disconnect is not session/close: clients can reopen their last handle.
+						// Materialize an otherwise lazy stub only now, not on every session/new.
+						try {
+							if (!record.session.sessionManager.isSessionOnDisk())
+								await record.session.sessionManager.ensureOnDisk();
+						} catch (error) {
+							logger.warn("Failed to retain ACP session on disconnect", { acpSessionId: sessionId, error });
+						}
 						await this.#disposeSessionRecord(record, reason);
 					} catch (error) {
 						logger.warn("Failed to clean up ACP session", { acpSessionId: sessionId, error });

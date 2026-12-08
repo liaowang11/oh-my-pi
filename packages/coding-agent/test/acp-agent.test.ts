@@ -847,7 +847,8 @@ describe("ACP agent", () => {
 	it("keeps an unprompted session/new out of session/list and deletes it on close", async () => {
 		const { harness, sessionId, session } = await openSession();
 		const sessionFile = session.sessionManager.getSessionFile()!;
-		expect(fs.existsSync(sessionFile)).toBe(true);
+		// The fork creates the file lazily; explicit close must not materialize it.
+		expect(fs.existsSync(sessionFile)).toBe(false);
 
 		const listed = await harness.agent.listSessions({ cwd: harness.cwdA });
 		expect(listed.sessions.map(info => info.sessionId)).not.toContain(sessionId);
@@ -1189,6 +1190,10 @@ describe("ACP agent", () => {
 			finalError: `${errorMessage}\nraw-http-request-save-failed=permission denied\n\n${contextFit}`,
 		});
 
+		// Replay also forwards the corresponding autonomous-session event. Wait for
+		// that ordered async delivery, not an arbitrary number of microtasks.
+		vi.useRealTimers();
+		await until(() => harness.extNotifications.length === 2);
 		expect(harness.extNotifications).toEqual([
 			{ method: "_omp/retry/start", params: { sessionId, attempt: 1, maxAttempts: 2, delayMs: 500, errorMessage } },
 			{
