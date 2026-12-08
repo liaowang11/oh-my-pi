@@ -1256,13 +1256,15 @@ describe("ACP agent", () => {
 			const published = Promise.withResolvers<SessionNotification>();
 
 			let releaseDiscovery: { resolve: () => void; reject: (error?: unknown) => void } | undefined;
+			// The hook fires for other sessions before attach() returns the target's id.
+			const attached: { sessionId: string | undefined } = { sessionId: undefined };
 			const harness = await createHarness({
 				configureSession: session => {
 					releaseDiscovery = session.holdBackgroundRefresh();
 				},
 				sessionUpdateHook: notification => {
 					if (
-						notification.sessionId === targetSessionId &&
+						notification.sessionId === attached.sessionId &&
 						notification.update.sessionUpdate === "config_option_update"
 					) {
 						const modelOption = getSessionConfigOption(notification.update.configOptions, "model");
@@ -1274,7 +1276,8 @@ describe("ACP agent", () => {
 			vi.useFakeTimers();
 
 			const stored = await createStoredSession(harness);
-			const targetSessionId = await attachment.attach(harness, stored);
+			attached.sessionId = await attachment.attach(harness, stored);
+			const targetSessionId = attached.sessionId;
 			const session = harness.sessions.findLast(candidate => candidate.sessionId === targetSessionId);
 			if (!session) throw new Error(`${attachment.name} session was not attached`);
 			await advanceBootstrapGuard();
@@ -1369,6 +1372,10 @@ describe("ACP agent", () => {
 		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
 		const targetSessionId = created.sessionId;
 		const original = harness.findSession(created.sessionId)!;
+		// Explicit close now discards unprompted stubs. A stored conversation is
+		// what exposes replacement of the old model-discovery waiter on resume.
+		original.sessionManager.appendMessage({ role: "user", content: "keep", timestamp: Date.now() });
+		original.sessionManager.appendMessage(makeAssistantMessage("saved"));
 		await original.sessionManager.ensureOnDisk();
 		await advanceBootstrapGuard();
 		await original.backgroundRefreshStarted.promise;
