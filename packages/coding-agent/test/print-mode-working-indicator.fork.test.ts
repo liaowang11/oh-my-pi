@@ -258,7 +258,11 @@ describe("print mode working indicator", () => {
 				expect(stdoutOutput.join("")).toBe("");
 				expect(stderrOutput.join("")).toContain("nested provider failure");
 			} else {
-				const events = stdoutOutput.map(line => JSON.parse(line));
+				const events = stdoutOutput
+					.join("")
+					.split("\n")
+					.filter(line => line.length > 0)
+					.map(line => JSON.parse(line));
 				expect(events).toContainEqual({ type: "message_end", message });
 				expect(stderrOutput.join("")).toBe("");
 			}
