@@ -484,6 +484,7 @@ describe("cross-session messaging lifecycle", () => {
 			updateEditorBorderColor() {},
 			eventController: {
 				dispatchSessionEvent: async () => {},
+				reconcileMainRun: () => {},
 				takeDisplaceableComponents: () => [],
 				resetTranscriptAnchors: () => {},
 			},
