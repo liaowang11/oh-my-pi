@@ -88,6 +88,8 @@ describe("ACP idle maintenance", () => {
 					"compaction.idleEnabled": true,
 					"compaction.idleThresholdTokens": 1_000,
 					"compaction.idleTimeoutSeconds": COMPACTION_SECONDS,
+					// Prefix-free methods (the default) defer to cold resumption; a warm-prefix one runs on the idle timer.
+					"compaction.idleMethodOrder": ["soft"],
 				}),
 				modelRegistry,
 				sideStreamFn: side.stream,
