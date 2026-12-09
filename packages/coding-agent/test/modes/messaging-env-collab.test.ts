@@ -108,6 +108,8 @@ it("keeps messages buffered after failed collab restoration, including repeated 
 		eventController: {
 			dispatchSessionEvent: async () => {},
 			reconcileMainRun: () => {},
+			reconcileHostViewActivity: async () => {},
+			resetMainRun: () => {},
 			takeDisplaceableComponents: () => [],
 			resetTranscriptAnchors: () => {},
 		},
