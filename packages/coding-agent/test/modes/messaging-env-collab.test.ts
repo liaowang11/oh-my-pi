@@ -107,6 +107,7 @@ it("keeps messages buffered after failed collab restoration, including repeated 
 		updateEditorBorderColor: () => {},
 		eventController: {
 			dispatchSessionEvent: async () => {},
+			reconcileMainRun: () => {},
 			takeDisplaceableComponents: () => [],
 			resetTranscriptAnchors: () => {},
 		},

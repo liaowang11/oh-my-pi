@@ -112,6 +112,8 @@ export function guestContext(over: object = {}): InteractiveModeContext {
 		sessionManager: { getSessionFile: () => null, getSessionName: () => "local session", getCwd: () => "/local" },
 		session: {
 			messages: [],
+			// Cross-session messaging: the guest buffers peer mail while it swaps sessions.
+			suspendMessagingReceiving: () => noop,
 			switchSession: async () => true,
 			newSession: resolved,
 			agent: { state: { model: undefined }, setModel: noop, setThinkingLevel: noop, setDisableReasoning: noop },
