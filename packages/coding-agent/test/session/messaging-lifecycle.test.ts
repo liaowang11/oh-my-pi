@@ -485,6 +485,8 @@ describe("cross-session messaging lifecycle", () => {
 			eventController: {
 				dispatchSessionEvent: async () => {},
 				reconcileMainRun: () => {},
+				reconcileHostViewActivity: async () => {},
+				resetMainRun: () => {},
 				takeDisplaceableComponents: () => [],
 				resetTranscriptAnchors: () => {},
 			},

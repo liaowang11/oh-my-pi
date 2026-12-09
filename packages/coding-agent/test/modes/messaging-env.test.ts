@@ -63,8 +63,6 @@ describe("session messaging command environments", () => {
 			hasUI: false,
 			skills: [],
 			settings: Settings.isolated({
-				"async.enabled": false,
-				"bash.autoBackground.enabled": false,
 				"bashInterceptor.enabled": false,
 				"bash.direnv": "off",
 			}),
