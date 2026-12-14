@@ -166,6 +166,24 @@ export function editSessionModelRole(
 	session.setModelPreset({ ...current, roles: { ...current?.roles, [role]: value ?? null } });
 }
 
+/**
+ * Assign a role from a host that never writes config (ACP). A session on a preset, or one whose role
+ * edits are its own (`modelRoleStorage: session`), records it in the session file; any other session
+ * gets a runtime override.
+ */
+export function assignSessionModelRole(
+	settings: Settings,
+	session: Pick<AgentSession, "setModelPreset">,
+	role: string,
+	value: string,
+): void {
+	if (sessionModelPresetInEffect(settings) || cfgModelRoleStorage.get(settings) === "session") {
+		editSessionModelRole(settings, session, role, value);
+	} else {
+		settings.overrideModelRoles({ [role]: value });
+	}
+}
+
 /** Saved preset names, sorted; names a `--config`/runtime `null` tombstone hides are left out. */
 export function getModelPresetNames(settings: Settings): string[] {
 	return Object.keys(cfgModelPresets.get(settings))
