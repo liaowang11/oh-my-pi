@@ -13,6 +13,7 @@ import {
 	getRoleInfo,
 	roleCandidatePool,
 } from "../config/model-roles";
+import { editSessionModelRole, sessionModelPresetInEffect } from "../config/model-presets";
 import {
 	formatModelString,
 	getModelMatchPreferences,
@@ -185,6 +186,27 @@ function formatModelRoleListing(session: AgentSession, settings: Settings): stri
 }
 
 /**
+ * Session-scoped role edit. A session on a model preset records the edit on that preset (so it
+ * survives resume and `/modelpreset save` sees it); otherwise it goes to the runtime override layer.
+ */
+function setSessionRole(runtime: SlashCommandRuntime, role: string, value: string): void {
+	if (editSessionModelRole(runtime.settings, runtime.session, role, value)) return;
+	runtime.settings.overrideModelRoles({ [role]: value });
+}
+
+/** Undo a session-scoped role edit: drop it from the session's preset, or clear the runtime override. */
+function clearSessionRole(runtime: SlashCommandRuntime, role: string): void {
+	const current = sessionModelPresetInEffect(runtime.settings);
+	if (current?.roles && Object.hasOwn(current.roles, role)) {
+		const { [role]: _dropped, ...rest } = current.roles;
+		runtime.settings.clearModelRoleOverride(role);
+		runtime.session.setModelPreset({ ...current, roles: Object.keys(rest).length > 0 ? rest : undefined });
+		return;
+	}
+	runtime.settings.clearModelRoleOverride(role);
+}
+
+/**
  * `/model role <role> [selector|clear]`: text-mode, session-scoped counterpart
  * to the TUI's role-assignment model hub. `default` is special: it is the live
  * session model (set via `session.setModel`, never persisted here — matching
@@ -216,7 +238,7 @@ async function handleModelRoleSubcommand(rest: string, runtime: SlashCommandRunt
 		if (role === "default") {
 			return usage("The default role can't be cleared; use /model <selector> to switch it.", runtime);
 		}
-		runtime.settings.clearModelRoleOverride(role);
+		clearSessionRole(runtime, role);
 		await runtime.notifyConfigChanged?.();
 		await runtime.output(`${role} role cleared for this session.`);
 		return commandConsumed();
@@ -232,7 +254,7 @@ async function handleModelRoleSubcommand(rest: string, runtime: SlashCommandRunt
 			if (resolved.thinkingLevel !== undefined) runtime.session.setThinkingLevel(resolved.thinkingLevel);
 			await runtime.notifyTitleChanged?.();
 		} else {
-			runtime.settings.overrideModelRoles({ [role]: value });
+			setSessionRole(runtime, role, value);
 		}
 		await runtime.output(`${role} model set to ${formatModelString(resolved.model)} for this session.`);
 		await runtime.notifyConfigChanged?.();

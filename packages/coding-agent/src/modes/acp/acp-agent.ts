@@ -70,6 +70,7 @@ import {
 	applyModelPreset,
 	getModelPreset,
 	getModelPresetNames,
+	editSessionModelRole,
 	findActiveModelPreset,
 } from "../../config/model-presets";
 import { Settings } from "../../config/settings";
@@ -4742,7 +4743,7 @@ export class AcpAgent implements Agent {
 
 	/**
 	 * Saved model presets as one select. The current value is the preset the
-	 * session is on while it holds no role edits, else `_custom`. Uncategorized so clients keep treating the
+	 * session is on while it holds no role edits and its thinking level matches the preset's, else `_custom`. Uncategorized so clients keep treating the
 	 * `model` option as the single model picker.
 	 */
 	#buildModelPresetOption(session: AgentSession): SessionConfigOption | undefined {
@@ -4753,7 +4754,14 @@ export class AcpAgent implements Agent {
 		});
 		if (presets.length === 0) return undefined;
 		const active = findActiveModelPreset(settings);
-		const current = presets.some(entry => entry.name === active) ? (active as string) : MODEL_PRESET_CUSTOM;
+		const thinkingLevel = this.#getConfiguredThinkingLevel(session);
+		// A thinking level picked after the switch is not a role edit, so it is compared here.
+		const activeEntry = presets.find(
+			entry =>
+				entry.name === active &&
+				(entry.preset.defaultThinkingLevel === undefined || entry.preset.defaultThinkingLevel === thinkingLevel),
+		);
+		const current = activeEntry?.name ?? MODEL_PRESET_CUSTOM;
 		const options = presets.map(entry => ({
 			value: entry.name,
 			name: entry.name,
@@ -4833,10 +4841,13 @@ export class AcpAgent implements Agent {
 		}
 		await session.setModel(model);
 		// Retarget `default` for this session the way a preset switch does, so
-		// roles naming `@default` follow the pick. Nothing is persisted.
-		session.settings.overrideModelRoles({
-			default: formatRoleModelValue(session.settings, session.modelRegistry, "default", model),
-		});
+		// roles naming `@default` follow the pick. Nothing reaches the config.
+		const value = formatRoleModelValue(session.settings, session.modelRegistry, "default", model);
+		// A session on a preset records the pick as an edit of its own (so it shows Custom and
+		// survives resume); otherwise it is a runtime override.
+		if (!editSessionModelRole(session.settings, session, "default", value)) {
+			session.settings.overrideModelRoles({ default: value });
+		}
 	}
 
 	#setThinkingLevelById(session: AgentSession, value: string): void {

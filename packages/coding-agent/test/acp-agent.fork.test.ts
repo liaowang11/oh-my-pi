@@ -182,6 +182,9 @@ class FakeAgentSession {
 	get settings(): Settings {
 		return Settings.instance;
 	}
+	setModelPreset(preset: Parameters<Settings["setSessionModelPreset"]>[0]): void {
+		Settings.instance.setSessionModelPreset(preset);
+	}
 	promptCalls: string[] = [];
 	promptImages: unknown[][] = [];
 	steerCalls: Array<{ text: string; images: unknown[] }> = [];

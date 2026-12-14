@@ -46,8 +46,8 @@ function emptySessionStats(sessionId: string): SessionStats {
 	};
 }
 
-function createRuntime() {
-	const settings = Settings.isolated();
+function createRuntime(init?: Parameters<typeof Settings.isolated>[0]) {
+	const settings = Settings.isolated(init);
 	const output: string[] = [];
 	const fakeSessionManager = {
 		_sessionFile: undefined as string | undefined,
@@ -78,6 +78,8 @@ function createRuntime() {
 		},
 	};
 	const session = {
+		setModelPreset: (preset: Parameters<typeof settings.setSessionModelPreset>[0]) =>
+			settings.setSessionModelPreset(preset),
 		fastMode: false,
 		forcedToolChoice: undefined as string | undefined,
 		isStreaming: false,
@@ -1317,6 +1319,24 @@ describe("/model role", () => {
 		expect(runtime.settings.getModelRole("smol")).toBe("openai/gpt-5.2");
 		expect(runtime.settings.getGlobalModelRole("smol")).toBeUndefined();
 		expect(runtime.settings.getProjectModelRole("smol")).toBeUndefined();
+	});
+
+	it("model role smol <selector>: a session on a preset records the edit on the preset", async () => {
+		const { runtime, session } = createRuntime({
+			modelPresets: { work: { modelRoles: { smol: "anthropic/claude-haiku-4-5" } } },
+		});
+		session.setModelPreset({ preset: "work" });
+		session.getAvailableModels = () => [{ provider: "openai", id: "gpt-5.2" }];
+
+		await run("/model role smol openai/gpt-5.2", runtime);
+
+		expect(runtime.settings.sessionModelPreset).toEqual({ preset: "work", roles: { smol: "openai/gpt-5.2" } });
+		expect(runtime.settings.getModelRole("smol")).toBe("openai/gpt-5.2");
+
+		await run("/model role smol clear", runtime);
+
+		expect(runtime.settings.sessionModelPreset).toEqual({ preset: "work" });
+		expect(runtime.settings.getModelRole("smol")).toBe("anthropic/claude-haiku-4-5");
 	});
 
 	it("model role speech <selector>: resolves against the role's own model kind", async () => {
