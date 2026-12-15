@@ -2231,8 +2231,7 @@ export class AcpAgent implements Agent {
 		const turn = record.promptTurn;
 		if (!turn) return;
 		const isOwnTurnEnd = event.type === "agent_end" && !turn.parked && !turn.inheritedForeignTurn;
-		if (isOwnTurnEnd)
-			turn.latestTerminalOutcome = this.#resolvePromptOutcome(event, turn.cancelRequested);
+		if (isOwnTurnEnd) turn.latestTerminalOutcome = this.#resolvePromptOutcome(event, turn.cancelRequested);
 		// Only one terminal handler settles the prompt; it drains the others without waiting on itself.
 		const owner = isOwnTurnEnd && turn.settlementHandler === undefined;
 		const handling = this.#handlePromptEvent(record, turn, event, owner).catch((error: unknown) => {
