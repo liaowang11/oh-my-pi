@@ -1107,6 +1107,84 @@ describe("ModelRegistry", () => {
 			expect(registry.find("anthropic", "claude-opus-5-5")?.thinking?.efforts).toEqual([Effort.Low]);
 		});
 
+		test("custom openai-responses models opt into persistent only with explicit effortMap disabled", async () => {
+			const registry = await createFromYaml({
+				magpie: customProvider(
+					"openai-responses",
+					PROXY,
+					{
+						id: "group/astra",
+						reasoning: true,
+						thinking: {
+							mode: "effort",
+							efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Persistent],
+							effortMap: { persistent: "disabled" },
+						},
+					},
+					{
+						id: "unmapped-astra",
+						reasoning: true,
+						thinking: {
+							mode: "effort",
+							efforts: [Effort.Low, Effort.Persistent],
+						},
+					},
+				),
+			});
+			const astra = registry.find("magpie", "group/astra");
+			expect(astra?.supportsPersistentThinking).toBe(true);
+			expect(astra?.thinking).toMatchObject({
+				efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Persistent],
+				effortMap: { persistent: "disabled" },
+			});
+			const unmapped = registry.find("magpie", "unmapped-astra");
+			expect(unmapped?.supportsPersistentThinking).toBeUndefined();
+			expect(unmapped?.thinking?.efforts).toEqual([Effort.Low]);
+		});
+
+		test("modelOverrides opt into persistent on openai-responses only with effortMap disabled and strip Codex evidence on api changes", () => {
+			const optedInThinking = {
+				mode: "effort",
+				efforts: [Effort.Low, Effort.Persistent],
+				effortMap: { persistent: "disabled" },
+			};
+			const registry = create({
+				magpie: customProvider("openai-responses", PROXY, { id: "group/astra", reasoning: true }),
+				"other-completions": customProvider("openai-completions", PROXY, { id: "astra", reasoning: true }),
+				anthropic: { modelOverrides: { "claude-opus-5-5": { thinking: optedInThinking } } },
+				"openai-codex": { modelOverrides: { "gpt-6.3-astra": { api: "openai-responses" } } },
+			});
+			const patchedResponses = applyModelPatch(
+				registry.find("magpie", "group/astra")!,
+				{ thinking: optedInThinking as ThinkingConfig },
+				"merge",
+			);
+			expect(patchedResponses.supportsPersistentThinking).toBe(true);
+			expect(patchedResponses.thinking).toMatchObject({
+				efforts: [Effort.Low, Effort.Persistent],
+				effortMap: { persistent: "disabled" },
+			});
+
+			const patchedCompletions = applyModelPatch(
+				registry.find("other-completions", "astra")!,
+				{ thinking: optedInThinking as ThinkingConfig },
+				"merge",
+			);
+			expect(patchedCompletions.supportsPersistentThinking).toBeUndefined();
+			expect(patchedCompletions.thinking?.efforts).toEqual([Effort.Low]);
+			expect(registry.find("anthropic", "claude-opus-5-5")?.thinking?.efforts).toEqual([Effort.Low]);
+			expect(registry.find("openai-codex", "gpt-6.3-astra")?.thinking?.efforts).not.toContain(Effort.Persistent);
+
+			const codexDiscovered = row("custom-codex", "gpt-6.3-astra", "openai-codex-responses", PROXY, {
+				reasoning: true,
+				supportsPersistentThinking: true,
+				thinking: optedInThinking as ThinkingConfig,
+			});
+			const switched = applyModelPatch(codexDiscovered, { api: "openai-responses" }, "merge");
+			expect(switched.supportsPersistentThinking).toBeUndefined();
+			expect(switched.thinking?.efforts).toEqual([Effort.Low]);
+		});
+
 		test("custom rows keep explicit thinking verbatim; overrides replace it but keep catalog prefix binding", () => {
 			const customThinking: ThinkingConfig = { mode: "anthropic-adaptive", efforts: [Effort.Minimal, Effort.High] };
 			const budget: ThinkingConfig = { mode: "budget", efforts: [Effort.Low, Effort.Medium] };

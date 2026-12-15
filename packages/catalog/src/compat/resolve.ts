@@ -16,6 +16,7 @@
  * fallbacks cover unmatched targets.
  */
 import { Effort, STANDARD_EFFORTS, THINKING_EFFORTS } from "../effort";
+import { hasExplicitPersistentMapping } from "../model-thinking";
 import { classifyEndpointHosts, hasLocalLoopbackBaseUrl, type KnownHost, modelMatchesHost } from "../hosts";
 import {
 	type Api,
@@ -1290,9 +1291,10 @@ function resolveThinkingPolicy<TApi extends Api>(
 }
 
 /**
- * Codex lists may add or withdraw persistent without changing the generation's
- * ordinary depths. Never carry the opt-in mode across a copied model reference
- * to a transport without a matching wire contract.
+ * Codex lists and explicitly mapped Responses specs may add or withdraw
+ * persistent without changing ordinary depths. Never carry the opt-in mode
+ * across a copied model reference to a transport without a matching wire
+ * contract.
  */
 function resolvePersistentThinking(
 	spec: ModelSpec<Api>,
@@ -1301,7 +1303,14 @@ function resolvePersistentThinking(
 ): ThinkingConfig | undefined {
 	const offered = thinking.efforts.includes(Effort.Persistent);
 	if (!offered && !spec.supportsPersistentThinking) return thinking;
-	const wire = spec.api === "openai-codex-responses" ? rule.effortMap?.[Effort.Persistent] : undefined;
+	const wire =
+		spec.api === "openai-codex-responses"
+			? rule.effortMap?.[Effort.Persistent]
+			: spec.api === "openai-responses" &&
+				  spec.supportsPersistentThinking === true &&
+				  hasExplicitPersistentMapping(spec.thinking)
+				? "disabled"
+				: undefined;
 	if (wire !== undefined && spec.supportsPersistentThinking !== false) {
 		if (offered && thinking.effortMap?.[Effort.Persistent] === wire) return thinking;
 		return {

@@ -129,6 +129,7 @@ import {
 	isOpenAIResponsesRefusedEncryptedReasoningError,
 	isOpenAIResponsesStalePreviousResponseError,
 	isStrictToolsDisabledForScope,
+	mapOpenAIReasoningEffort,
 	markOpenAIPromptCacheBoundaries,
 	readOpenRouterRawMetadata,
 	type OpenAIPromptCacheBoundary,
@@ -491,6 +492,7 @@ const RESPONSES_STABLE_EFFORTS: Record<ResponsesStableEffort, true> = {
 	high: true,
 	xhigh: true,
 	max: true,
+	disabled: true,
 };
 
 function isResponsesStableEffort(effort: string): effort is ResponsesStableEffort {
@@ -502,7 +504,7 @@ function mapResponsesEffort(
 	model: Model<"openai-responses">,
 	level: Effort | NonNullable<OpenAIResponsesOptions["reasoning"]>,
 ): string {
-	return model.compat.reasoningEffortMap?.[level] ?? model.thinking?.effortMap?.[level] ?? level;
+	return mapOpenAIReasoningEffort(model, model.compat, level);
 }
 
 export interface OpenAIResponsesChainState {

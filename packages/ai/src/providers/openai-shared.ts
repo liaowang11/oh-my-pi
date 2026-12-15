@@ -1,8 +1,8 @@
 import { toClinePassWireModelId } from "@oh-my-pi/pi-catalog/cline-pass-model-id";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { toFirepassWireModelId, toFireworksWireModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
-import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
+import { hasExplicitPersistentMapping, minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type {
 	CatalogPolicyInputs,
@@ -1125,11 +1125,19 @@ export interface OpenAICompatPolicy {
  * request transformer.
  */
 export function mapOpenAIReasoningEffort(
-	model: Pick<Model, "thinking">,
+	model: Pick<Model, "thinking"> & Partial<Pick<Model, "provider" | "id">>,
 	compat: { reasoningEffortMap?: Partial<Record<Effort, string>> } | undefined,
 	effort: string,
 ): string {
 	const level = effort as Effort;
+	if (level === Effort.Persistent) {
+		const mapped = model.thinking?.effortMap?.[Effort.Persistent];
+		if (mapped !== "disabled") {
+			const label = model.provider && model.id ? `${model.provider}/${model.id}` : "model";
+			throw new Error(`Missing persistent reasoning mapping for ${label}`);
+		}
+		return mapped;
+	}
 	return compat?.reasoningEffortMap?.[level] ?? model.thinking?.effortMap?.[level] ?? effort;
 }
 
@@ -1171,8 +1179,14 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 ): OpenAICompatPolicy {
 	const baseCompat = (options.compat ?? model.compat) as OpenAICompatPolicyCompat;
 	const requestedEffort = options.reasoning;
-	if (requestedEffort === "persistent") {
-		throw new Error(`Thinking effort persistent is not supported by ${model.provider}/${model.id}`);
+	if (requestedEffort === Effort.Persistent) {
+		if (
+			options.endpoint !== "responses" ||
+			model.api !== "openai-responses" ||
+			!hasExplicitPersistentMapping(model.thinking)
+		) {
+			throw new Error(`Thinking effort persistent is not supported by ${model.provider}/${model.id}`);
+		}
 	}
 	const modelSupported = Boolean(model.reasoning);
 	const forcedToolChoiceSuppressesReasoning =
@@ -1213,6 +1227,9 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 		enabled && baseCompat.whenThinking ? (baseCompat.whenThinking as OpenAICompatPolicyCompat) : baseCompat;
 	const omitReasoningEffort =
 		options.omitReasoningEffort ?? (compat.omitReasoningEffort || !compat.supportsReasoningEffort);
+	if (enabled && requestedEffort === Effort.Persistent && omitReasoningEffort) {
+		throw new Error(`Thinking effort persistent requires wire reasoning.effort for ${model.provider}/${model.id}`);
+	}
 	const disableMode = compat.reasoningDisableMode;
 	let wireEffort =
 		enabled && requestedEffort !== undefined ? mapOpenAIReasoningEffort(model, compat, requestedEffort) : undefined;

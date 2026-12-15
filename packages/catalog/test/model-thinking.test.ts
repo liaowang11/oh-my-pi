@@ -13,7 +13,12 @@ import {
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { Api, Model, ModelSpec, Provider, ThinkingConfig, ThinkingControlMode } from "@oh-my-pi/pi-catalog/types";
 
-type Extra = Partial<Pick<ModelSpec<Api>, "name" | "baseUrl" | "reasoning" | "compat" | "thinking" | "requestModelId">>;
+type Extra = Partial<
+	Pick<
+		ModelSpec<Api>,
+		"name" | "baseUrl" | "reasoning" | "compat" | "thinking" | "requestModelId" | "supportsPersistentThinking"
+	>
+>;
 
 const FIREWORKS = "https://api.fireworks.ai/inference/v1";
 const OPENROUTER = "https://openrouter.ai/api/v1";
@@ -646,6 +651,45 @@ describe("model thinking runtime helpers", () => {
 		});
 		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.High]);
 		expect(model.thinking?.effortMap).toBeUndefined();
+	});
+
+	it("keeps persistent on openai-responses only with explicit opt-in and disabled mapping", () => {
+		const optedIn = mk("group/astra", "openai-responses", "magpie", {
+			supportsPersistentThinking: true,
+			thinking: th("effort", "low high persistent", { effortMap: { persistent: "disabled" } }),
+		});
+		expect(getSupportedEfforts(optedIn)).toEqual([Effort.Low, Effort.High, Effort.Persistent]);
+		expect(optedIn.thinking?.effortMap).toEqual({ persistent: "disabled" });
+
+		// Missing effortMap, non-disabled target, or missing persistent offer all refuse to enable persistent.
+		const missingMap = mk("group/astra", "openai-responses", "magpie", {
+			supportsPersistentThinking: true,
+			thinking: th("effort", "low high persistent"),
+		});
+		expect(getSupportedEfforts(missingMap)).toEqual([Effort.Low, Effort.High]);
+		expect(missingMap.thinking?.effortMap).toBeUndefined();
+
+		const wrongMap = mk("group/astra", "openai-responses", "magpie", {
+			supportsPersistentThinking: true,
+			thinking: th("effort", "low high persistent", { effortMap: { persistent: "high" } }),
+		});
+		expect(getSupportedEfforts(wrongMap)).toEqual([Effort.Low, Effort.High]);
+		expect(wrongMap.thinking?.effortMap).toBeUndefined();
+
+		const notOffered = mk("group/astra", "openai-responses", "magpie", {
+			supportsPersistentThinking: true,
+			thinking: th("effort", "low high", { effortMap: { persistent: "disabled" } }),
+		});
+		expect(getSupportedEfforts(notOffered)).toEqual([Effort.Low, Effort.High]);
+
+		for (const api of ["openai-completions", "openrouter", "azure-openai-responses", "anthropic-messages"] as const) {
+			const other = mk("group/astra", api, "magpie", {
+				supportsPersistentThinking: true,
+				thinking: th("effort", "low high persistent", { effortMap: { persistent: "disabled" } }),
+			});
+			expect(getSupportedEfforts(other)).toEqual([Effort.Low, Effort.High]);
+			expect(other.thinking?.effortMap).toBeUndefined();
+		}
 	});
 
 	it("requireSupportedEffort returns served tiers and names the ladder when rejecting", () => {
