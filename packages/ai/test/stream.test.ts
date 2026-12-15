@@ -4,10 +4,10 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Effort } from "@oh-my-pi/pi-ai";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { __resetVertexTokenCache } from "@oh-my-pi/pi-ai/providers/google-auth";
-import { complete, stream } from "@oh-my-pi/pi-ai/stream";
+import { complete, stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
 	Api,
 	AssistantMessage,
@@ -21,6 +21,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { $which } from "@oh-my-pi/pi-utils";
 import { removeWithRetries } from "../../utils/src/temp";
+import { sse, textEvents } from "./fixtures/openai-responses-server";
 import { withEnv } from "./helpers";
 import { e2eApiKey, resolveApiKey } from "./oauth";
 
@@ -541,6 +542,84 @@ describe("google-vertex env auth", () => {
 			// Mistral rejects user turns directly after tool results: a bridge assistant follows.
 			expect(wire[toolIndex + 1]?.role).toBe("assistant");
 		});
+	});
+});
+
+describe("streamSimple persistent opt-in", () => {
+	const persistentThinking = {
+		mode: "effort" as const,
+		efforts: [Effort.Low, Effort.High, Effort.Persistent],
+		effortMap: { persistent: "disabled" },
+	};
+
+	it("dispatches persistent on an explicitly mapped openai-responses model with effort disabled", async () => {
+		const model = buildModel({
+			id: "group/astra",
+			name: "group/astra",
+			api: "openai-responses",
+			provider: "magpie",
+			baseUrl: "https://magpie.example.com/v1",
+			reasoning: true,
+			supportsPersistentThinking: true,
+			thinking: persistentThinking,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 32_000,
+		});
+		let body: Record<string, unknown> | undefined;
+		const response = await streamSimple(model, hello, {
+			apiKey: "test-key",
+			reasoning: Effort.Persistent,
+			fetch: async (_input, init) => {
+				body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+				return sse(textEvents("ok", "resp_persistent"));
+			},
+		}).result();
+		expect(response.stopReason).toBe("stop");
+		expect(body?.reasoning).toEqual({ effort: "disabled", summary: "auto" });
+	});
+
+	it("rejects persistent on unmapped openai-responses and other non-Codex transports", () => {
+		const unmappedResponses: Model<"openai-responses"> = {
+			...buildModel({
+				id: "unmapped",
+				name: "unmapped",
+				api: "openai-responses",
+				provider: "custom",
+				baseUrl: "https://proxy.example.com/v1",
+				reasoning: true,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128_000,
+				maxTokens: 16_000,
+			}),
+			thinking: { mode: "effort", efforts: [Effort.Low, Effort.Persistent] },
+		};
+		expect(() =>
+			streamSimple(unmappedResponses, hello, { apiKey: "test-key", reasoning: Effort.Persistent }),
+		).toThrow(/Persistent reasoning/);
+
+		for (const api of ["openrouter", "openai-completions", "azure-openai-responses"] as const) {
+			const forced = {
+				...buildModel({
+					id: "forced-astra",
+					name: "forced-astra",
+					api,
+					provider: api === "openrouter" ? "openrouter" : "custom",
+					baseUrl: "https://proxy.example.com/v1",
+					reasoning: true,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 128_000,
+					maxTokens: 16_000,
+				}),
+				thinking: persistentThinking,
+			} as Model;
+			expect(() => streamSimple(forced, hello, { apiKey: "test-key", reasoning: Effort.Persistent })).toThrow(
+				/Persistent reasoning/,
+			);
+		}
 	});
 });
 

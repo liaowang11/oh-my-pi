@@ -2290,7 +2290,7 @@ export interface Reasoning {
 	summary?: "auto" | "concise" | "detailed" | null;
 }
 
-export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "disabled" | null;
 
 export interface ResponseFormatJSONObject {
 	type: "json_object";

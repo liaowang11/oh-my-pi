@@ -90,6 +90,9 @@ export function createReferenceResolver<TApi extends Api>(
 		const providerRef = providerRefs.get(modelId);
 		if (providerRef) return providerRef;
 		const globalRef = globalRefs.get(modelId);
-		return globalRef ? toModelSpec(globalRef as Model<TApi>) : undefined;
+		if (!globalRef) return undefined;
+		const spec = toModelSpec(globalRef as Model<TApi>);
+		delete spec.supportsPersistentThinking;
+		return spec;
 	};
 }
