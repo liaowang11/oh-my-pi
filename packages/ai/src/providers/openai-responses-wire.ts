@@ -6493,7 +6493,7 @@ export interface Reasoning {
  * - `xhigh` is supported for all models after `gpt-5.1-codex-max`.
  * - `max` is supported for `gpt-5.6` and later models.
  */
-export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | null;
+export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "disabled" | null;
 /**
  * JSON object response format. An older method of generating JSON responses. Using
  * `json_schema` is recommended for models that support it. Note that the model

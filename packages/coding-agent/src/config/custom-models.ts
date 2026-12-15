@@ -1,5 +1,6 @@
 import type { Api, Model, ModelSpec, RemoteCompactionConfig } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { hasExplicitPersistentMapping } from "@oh-my-pi/pi-catalog/model-thinking";
 import { getVariantAliasSources, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
 import {
 	costReference,
@@ -145,6 +146,11 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		(options.useDefaults ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : undefined);
 	const input = resolvedModel.input ?? reference?.input ?? (options.useDefaults ? ["text"] : undefined);
 	const supportsTools = resolvedModel.supportsTools ?? reference?.supportsTools;
+	// Only user-authored OpenAI Responses thinking that explicitly maps persistent -> "disabled" opts in.
+	const supportsPersistentThinking =
+		resolvedModel.api === "openai-responses" && hasExplicitPersistentMapping(resolvedModel.thinking)
+			? true
+			: undefined;
 	const built = buildModel({
 		id: resolvedModel.id,
 		name: resolvedModel.name ?? (options.useDefaults ? resolvedModel.id : undefined),
@@ -159,6 +165,7 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 			reference,
 			resolvedModel.providerType ?? resolvedModel.provider,
 		),
+		...(supportsPersistentThinking !== undefined ? { supportsPersistentThinking } : {}),
 		input: input as ("text" | "image" | "audio")[],
 		imageInputDecoder: resolvedModel.imageInputDecoder,
 		imageCountBudget: resolvedModel.imageCountBudget,

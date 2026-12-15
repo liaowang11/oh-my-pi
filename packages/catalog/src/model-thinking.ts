@@ -207,6 +207,18 @@ export function minimumSupportedEffort<TApi extends Api>(model: ApiModel<TApi>):
 }
 
 /**
+ * Whether a thinking configuration explicitly offers `persistent` and maps it
+ * to the `"disabled"` wire effort required on supported endpoints.
+ */
+export function hasExplicitPersistentMapping(
+	thinking: Pick<ThinkingConfig, "efforts" | "effortMap"> | undefined,
+): boolean {
+	return (
+		thinking?.efforts.includes(Effort.Persistent) === true && thinking.effortMap?.[Effort.Persistent] === "disabled"
+	);
+}
+
+/**
  * Clamp target for effort-less requests on `thinking.requiresEffort` models:
  * the effort whose wire route equals the model's default wire id
  * (`requestModelId`), so a collapsed row clamps to the tier it already

@@ -404,6 +404,47 @@ describe("openai-responses configuration_update", () => {
 		expectUpdate(next, "high");
 	});
 
+	it("replays persistent as disabled between ordinary efforts on openai-responses", async () => {
+		const responsesAstra = buildModel({
+			...model,
+			id: "group/astra",
+			provider: "magpie",
+			baseUrl: "https://magpie.example.com/v1",
+			supportsPersistentThinking: true,
+			compat: { supportsConfigurationUpdate: true },
+			thinking: {
+				mode: "effort",
+				efforts: [Effort.Low, Effort.High, Effort.Persistent],
+				effortMap: { persistent: "disabled" },
+			},
+		} as ModelSpec<"openai-responses">);
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const bodies: RequestBody[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			bodies.push(JSON.parse(String(init?.body)) as RequestBody);
+			return sse(`resp_${bodies.length}`);
+		};
+		const run = (messages: Context["messages"], reasoning: "high" | "persistent") =>
+			streamOpenAIResponses(
+				responsesAstra,
+				{ systemPrompt: ["stable system"], messages },
+				{ apiKey: "test-key", fetch, providerSessionState, sessionId: "magpie-persistent-session", reasoning },
+			).result();
+
+		const turn1 = { role: "user" as const, content: "one", timestamp: 1 };
+		const reply1 = await run([turn1], "high");
+		const turn2 = { role: "user" as const, content: "two", timestamp: 3 };
+		const reply2 = await run([turn1, reply1, turn2], "persistent");
+		const turn3 = { role: "user" as const, content: "three", timestamp: 5 };
+		await run([turn1, reply1, turn2, reply2, turn3], "high");
+
+		expect(bodies).toHaveLength(3);
+		for (const body of bodies) expect(requestEffort(body)).toBe("high");
+		expectUpdate(bodies[1]!, "disabled");
+		const updates3 = inputItems(bodies[2]!).filter(item => item.type === "configuration_update");
+		expect(updates3).toEqual([update("disabled"), update("high")]);
+	});
+
 	const proxy = { provider: "astra-proxy", baseUrl: "https://proxy.example.com/v1" };
 	it.each([
 		["disabled", { supportsConfigurationUpdate: false }, false, false],

@@ -11,6 +11,7 @@ import {
 import {
 	defaultSupportedEffort,
 	GOOGLE_THINKING_BUDGETS,
+	hasExplicitPersistentMapping,
 	mapEffortToAnthropicAdaptiveEffort,
 	mapEffortToGoogleThinkingLevel,
 	minimumSupportedEffort,
@@ -1108,7 +1109,7 @@ function streamSimpleRequest<TApi extends Api>(
 
 	if (requestOptions.reasoning === Effort.Persistent) {
 		requireSupportedEffort(model, requestOptions.reasoning);
-		if (model.api !== "openai-codex-responses") standardEffort(requestOptions.reasoning);
+		if (!supportsPersistentTransport(model)) standardEffort(requestOptions.reasoning);
 	}
 	return withProbedThinking(model, context, requestOptions, streamSimpleDispatch);
 }
@@ -1415,8 +1416,19 @@ function resolveSupportedMappedReasoningEffort<TApi extends Api>(
 export function standardEffort(effort: Effort): StandardEffort;
 export function standardEffort(effort: Effort | undefined): StandardEffort | undefined;
 export function standardEffort(effort: Effort | undefined): StandardEffort | undefined {
-	if (effort === Effort.Persistent) throw new Error("Persistent reasoning requires a supported Codex model");
+	if (effort === Effort.Persistent) {
+		throw new Error(
+			"Persistent reasoning requires a supported Codex model or an explicitly mapped OpenAI Responses model",
+		);
+	}
 	return effort;
+}
+
+function supportsPersistentTransport(model: Model<Api>): boolean {
+	return (
+		model.api === "openai-codex-responses" ||
+		(model.api === "openai-responses" && hasExplicitPersistentMapping(model.thinking))
+	);
 }
 
 function resolveOpenAiReasoningEffort<TApi extends Api>(
@@ -1424,6 +1436,17 @@ function resolveOpenAiReasoningEffort<TApi extends Api>(
 	options?: SimpleStreamOptions,
 ): StandardEffort | undefined {
 	return standardEffort(resolveMappedReasoningEffort(model, options));
+}
+
+function resolveOpenAiResponsesReasoningEffort<TApi extends Api>(
+	model: Model<TApi>,
+	options?: SimpleStreamOptions,
+): Effort | undefined {
+	const effort = resolveMappedReasoningEffort(model, options);
+	if (effort === Effort.Persistent && hasExplicitPersistentMapping(model.thinking)) {
+		return effort;
+	}
+	return standardEffort(effort);
 }
 
 function resolveMappedReasoningEffort<TApi extends Api>(
@@ -1820,7 +1843,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "openai-responses":
 			return castApi<"openai-responses">({
 				...base,
-				reasoning: resolveOpenAiReasoningEffort(model, options),
+				reasoning: resolveOpenAiResponsesReasoningEffort(model, options),
 				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
 				serviceTier: options?.serviceTier,
 				reasoningSummary,

@@ -87,6 +87,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"high?": "string",
 		"xhigh?": "string",
 		"max?": "string",
+		"persistent?": "string",
 	});
 
 	const OpenAICompatFields = {

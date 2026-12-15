@@ -1,6 +1,7 @@
 import type { Api, Model, ModelSpec, RemoteCompactionConfig, ThinkingConfig } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { hasExplicitPersistentMapping } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isVertexExpressOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
 import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models";
@@ -359,7 +360,19 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 			}
 		}
 	}
-	const built = buildModel({ ...toModelSpec(result), compat } as ModelSpec<Api>);
+	const spec = toModelSpec(result);
+	// Switching APIs cannot carry Codex persistent evidence onto another transport.
+	if (patch.api !== undefined && patch.api !== base.api) {
+		delete spec.supportsPersistentThinking;
+	}
+	if (result.api === "openai-responses" && patch.thinking !== undefined) {
+		if (hasExplicitPersistentMapping(patch.thinking)) {
+			spec.supportsPersistentThinking = true;
+		} else {
+			delete spec.supportsPersistentThinking;
+		}
+	}
+	const built = buildModel({ ...spec, compat } as ModelSpec<Api>);
 	// A patch offering persistent must keep the catalog's result: it supplies
 	// the Codex wire mapping and removes the mode on unsupported transports.
 	if (
