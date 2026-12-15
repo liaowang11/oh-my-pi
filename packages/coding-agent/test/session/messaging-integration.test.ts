@@ -141,7 +141,7 @@ describe("top-level cross-session delivery", () => {
 		const binding = await bindSessionMessaging(session, { directPrint: false });
 		bindings.push(binding);
 		binding.ready();
-		await session.refreshBaseSystemPrompt();
+		await session.forceHeadFold();
 		return { session, contexts, binding, notices, firstTurn: firstTurn.promise };
 	}
 
