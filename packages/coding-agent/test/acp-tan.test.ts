@@ -54,6 +54,7 @@ function cloneStub(report: string) {
 		getEnabledToolNames: vi.fn(() => []),
 		getMountedToolCommandNames: vi.fn(() => []),
 		setActiveToolPresentation: vi.fn(async () => {}),
+		adoptWireTools: vi.fn(),
 		subscribe: vi.fn(() => () => {}),
 		isAdvisorActive: vi.fn(() => false),
 		prompt,
