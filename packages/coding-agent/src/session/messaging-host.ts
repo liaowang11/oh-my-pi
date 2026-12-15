@@ -100,7 +100,7 @@ export async function bindSessionMessaging(
 			service = started;
 			unavailableReasons.delete(session);
 			session.setMessaging(started);
-			await session.refreshBaseSystemPrompt();
+			await session.forceHeadFold();
 			const onNameChange = () => {
 				void claimIdentity().catch(error =>
 					logger.warn("Failed to claim cross-session name", { error: String(error) }),

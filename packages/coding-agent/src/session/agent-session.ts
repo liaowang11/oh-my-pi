@@ -4493,7 +4493,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (service && this.#messagingSuspensionDepth > 0)
 			this.#resumeMessagingReceiving = service.suspendReceiving(this.#suspendedMessagingIdentity);
 		this.#sessionMentionCache = undefined;
-		void this.refreshBaseSystemPrompt().catch(error => {
+		void this.forceHeadFold().catch(error => {
 			logger.warn("Failed to refresh cross-session system prompt", { error: String(error) });
 		});
 	}

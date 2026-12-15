@@ -6511,7 +6511,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						messagingPromptPolicy.list === previous.list)
 				)
 					return;
-				void session.refreshBaseSystemPrompt().catch(error => {
+				void session.forceHeadFold().catch(error => {
 					session.emitNotice("error", `Failed to rebuild the system prompt after a settings change: ${error}`);
 				});
 			}),
