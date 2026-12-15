@@ -291,6 +291,7 @@ export class PeerMentions implements MentionPart {
 				distance: 1,
 				statusRank: statusOrder("idle"),
 				score: hit.score,
+				sessionId: undefined,
 			});
 		}
 
