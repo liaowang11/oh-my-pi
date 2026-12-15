@@ -187,7 +187,7 @@ test("accepted print turns can send real replies after cutoff and before full bi
 			current = service;
 		},
 		registerSessionChangeCallback: () => () => {},
-		refreshBaseSystemPrompt: async () => {},
+		forceHeadFold: async () => {},
 		deliverRemoteMessages: async (batch: readonly RemoteDelivery[]) => {
 			accepted.push(...batch);
 			return true;
