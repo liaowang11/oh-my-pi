@@ -3931,7 +3931,7 @@ describe("ACP agent", () => {
 		await harness.agent.prompt({
 			sessionId: created.sessionId,
 			messageId: "00000000-0000-4000-8000-000000000004",
-			prompt: [{ type: "text", text: "/reload-plugins" }],
+			prompt: [{ type: "text", text: "/reload keep" }],
 		} as PromptRequest);
 
 		const commandUpdates = harness.updates.filter(
