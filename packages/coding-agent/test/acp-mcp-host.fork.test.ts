@@ -421,10 +421,13 @@ describe("ACP MCP host discovery and session wiring", () => {
 		expect(await Bun.file(path.join(projectDir, ".mcp.json")).json()).toHaveProperty("mcpServers.from_root");
 		expect(await run("/mcp disable client_srv")).toContain("declared by the ACP client");
 
-		// A discovered server is disabled through the user override list and stays listed after reload.
+		// A discovered server toggles through the user override list, and the live session follows at once.
 		expect(await run("/mcp disable from_root")).toContain('Server "from_root" disabled');
-		await run("/mcp reload");
 		expect(await run("/mcp list")).toMatch(/^from_root \| .* \| disabled \| /m);
+		expect(await run("/mcp test from_root")).toContain("not found");
+		expect(await run("/mcp enable from_root")).toContain('Server "from_root" enabled');
+		expect(await run("/mcp list")).toMatch(/^from_root \| http \| enabled \| .* \[project \.mcp\.json\]$/m);
+		expect(await run("/mcp test from_root")).toContain('Server "from_root" connected (1 tools).');
 	});
 
 	it("wires ACP record.mcpManager into mcp://, skill://, and eval namespace docs with per-session isolation", async () => {

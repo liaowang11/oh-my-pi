@@ -335,6 +335,12 @@ async function handleEnableDisableCommand(
 			name,
 			enabled,
 		});
+		// Apply now where the host keeps a live manager (ACP): otherwise the session keeps the old
+		// server set, and a re-enabled discovered server would be in no file, list or manager.
+		if (runtime.reloadMcpServers) {
+			await runtime.reloadMcpServers();
+			await runtime.refreshCommands();
+		}
 		await runtime.output(
 			`Server "${name}" ${enabled ? "enabled" : "disabled"}${entry?.scope ? ` (${entry.scope} config)` : entry ? ` (user override list; ${entry.label})` : ""}.`,
 		);
