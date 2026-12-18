@@ -388,6 +388,45 @@ describe("ACP MCP host discovery and session wiring", () => {
 		expect(reloadedTools).toContain("mcp__disk_two_two_tool");
 	});
 
+	it("/mcp list, test, disable, and remove see the servers the session discovered and the client declared", async () => {
+		const discovered = createFixture({ name: "discovered", tools: ["probe"] });
+		const client = createFixture({ name: "client", tools: ["client_tool"] });
+		// A Claude-format root `.mcp.json`: found by discovery, not by OMP's own mcp.json paths.
+		clearFsCache();
+		await Bun.write(
+			path.join(projectDir, ".mcp.json"),
+			JSON.stringify({ mcpServers: { from_root: { type: "http", url: discovered.url } } }),
+		);
+
+		const harness = createTestHarness({ "acp.discoverMcp": true });
+		const created = await harness.agent.newSession({
+			cwd: projectDir,
+			mcpServers: [mcpClientConfig("client_srv", client.url)],
+		});
+		const run = async (text: string) => {
+			const from = harness.updates.length;
+			await harness.agent.prompt({ sessionId: created.sessionId, prompt: [{ type: "text", text }] });
+			return harness.chunkText(created.sessionId, from);
+		};
+
+		const listed = await run("/mcp list");
+		expect(listed).not.toContain("No MCP servers configured");
+		expect(listed).toMatch(/^from_root \| http \| enabled \| .* \[project \.mcp\.json\]$/m);
+		expect(listed).toMatch(/^client_srv \| http \| enabled \| .* \[acp client\]$/m);
+
+		expect(await run("/mcp test from_root")).toContain('Server "from_root" connected (1 tools).');
+		expect(await run("/mcp test client_srv")).toContain('Server "client_srv" connected (1 tools).');
+
+		expect(await run("/mcp remove from_root")).toMatch(/not in OMP's .*config.*\.mcp\.json/);
+		expect(await Bun.file(path.join(projectDir, ".mcp.json")).json()).toHaveProperty("mcpServers.from_root");
+		expect(await run("/mcp disable client_srv")).toContain("declared by the ACP client");
+
+		// A discovered server is disabled through the user override list and stays listed after reload.
+		expect(await run("/mcp disable from_root")).toContain('Server "from_root" disabled');
+		await run("/mcp reload");
+		expect(await run("/mcp list")).toMatch(/^from_root \| .* \| disabled \| /m);
+	});
+
 	it("wires ACP record.mcpManager into mcp://, skill://, and eval namespace docs with per-session isolation", async () => {
 		const mcpServer = createFixture({
 			name: "fixture",
