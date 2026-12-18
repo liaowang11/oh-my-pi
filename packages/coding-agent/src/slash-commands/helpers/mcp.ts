@@ -1,4 +1,6 @@
+import * as path from "node:path";
 import { errorMessage, getMCPConfigPath, logger } from "@oh-my-pi/pi-utils";
+import type { SourceMeta } from "../../capability/types";
 import { connectToServer, disconnectServer, listPrompts, listResources, listTools } from "../../mcp/client";
 import { isMcpServerEnabled, mcpServerOverrideLists } from "../../mcp/config";
 import {
@@ -20,6 +22,7 @@ import {
 import type { MCPServerConfig, MCPServerConnection } from "../../mcp/types";
 import { parseCommandArgs } from "../../utils/command-args";
 import { openPath } from "../../utils/open";
+import { shortenPath } from "../../utils/render-utils";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime } from "../types";
 import { type ConfigScope, commandConsumed, parseNamedScopeArgs, parseSubcommand, usage } from "./parse";
 
@@ -38,12 +41,34 @@ const INVALID_SCOPE = "Invalid --scope value. Use project or user.";
 
 interface McpConfigEntry {
 	name: string;
-	config: MCPServerConfig;
-	scope: ConfigScope;
+	/** Absent only for a `disabledServers` name that no source currently defines. */
+	config?: MCPServerConfig;
+	/** Set when the entry lives in one of OMP's own mcp.json files (the files `/mcp` can edit). */
+	scope?: ConfigScope;
+	/** Where the session's live manager found it, for servers outside OMP's own files. */
+	source?: SourceMeta;
+	/** Shown in brackets by `/mcp list`. */
+	label: string;
 	enabled: boolean;
 }
 
-/** Configured servers, project first: a project entry (even a disabled one) shadows a same-named user entry. */
+function describeSource(source: SourceMeta | undefined, cwd: string, mounted: boolean): string {
+	if (mounted) return "mounted";
+	if (!source) return "session";
+	if (source.provider === "acp") return "acp client";
+	const relative = path.relative(cwd, source.path);
+	const shown =
+		relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative : shortenPath(source.path);
+	return `${source.level} ${shown}`;
+}
+
+/**
+ * Configured servers as the session sees them. OMP's own files come first: a project entry
+ * (even a disabled one) shadows a same-named user entry. The host's live manager (ACP) adds what
+ * the session actually discovered (`acp.discoverMcp`, `mcp.acpServers`: `.mcp.json`, Claude,
+ * plugins, …) or the client declared; a client-declared server replaces a same-named file entry,
+ * as it does at runtime. `disabledServers` names no source defines any more stay listed as disabled.
+ */
 async function readMcpConfigEntries(runtime: SlashCommandRuntime): Promise<McpConfigEntry[]> {
 	const [userConfig, projectConfig] = await Promise.all([
 		readMCPConfigFile(getMCPConfigPath("user", runtime.cwd)),
@@ -61,14 +86,40 @@ async function readMcpConfigEntries(runtime: SlashCommandRuntime): Promise<McpCo
 		for (const name in servers) {
 			if (entries.has(name)) continue;
 			const config = servers[name]!;
-			entries.set(name, { name, config, scope, enabled: isMcpServerEnabled(name, config, overrideLists) });
+			entries.set(name, {
+				name,
+				config,
+				scope,
+				label: scope,
+				enabled: isMcpServerEnabled(name, config, overrideLists),
+			});
 		}
+	}
+	const manager = runtime.mcpManager;
+	for (const summary of manager?.listServers() ?? []) {
+		const { name } = summary;
+		const source = manager!.getSource(name);
+		if (entries.has(name) && source?.provider !== "acp") continue;
+		entries.set(name, {
+			name,
+			config: manager!.getServerConfig(name),
+			source,
+			label: describeSource(source, runtime.cwd, summary.origin === "mounted"),
+			enabled: true,
+		});
+	}
+	for (const name of overrideLists.disabledServers) {
+		if (!entries.has(name)) entries.set(name, { name, label: "user disabledServers", enabled: false });
 	}
 	return [...entries.values()];
 }
 
-async function getMcpConfiguredServers(runtime: SlashCommandRuntime): Promise<McpConfigEntry[]> {
-	return (await readMcpConfigEntries(runtime)).filter(entry => entry.enabled);
+type RunnableMcpEntry = McpConfigEntry & { config: MCPServerConfig };
+
+async function getMcpConfiguredServers(runtime: SlashCommandRuntime): Promise<RunnableMcpEntry[]> {
+	return (await readMcpConfigEntries(runtime)).filter(
+		(entry): entry is RunnableMcpEntry => entry.enabled && entry.config !== undefined,
+	);
 }
 
 function parseMcpAddArgs(rest: string): ParsedMcpAddArgs | { error: string } {
@@ -216,7 +267,8 @@ async function handleAddCommand(rest: string, runtime: SlashCommandRuntime): Pro
 }
 
 /** Where a configured server lives, without leaking credentials carried in a URL's query or userinfo. */
-function describeServerLocation(config: MCPServerConfig): string | undefined {
+function describeServerLocation(config: MCPServerConfig | undefined): string | undefined {
+	if (!config) return undefined;
 	if (config.type !== "http" && config.type !== "sse") return config.command;
 	const raw = config.url;
 	// A missing URL falls back to `(unknown)`; `(hidden)` is reserved for unparseable values.
@@ -237,8 +289,8 @@ async function handleListCommand(runtime: SlashCommandRuntime): Promise<SlashCom
 				? "No MCP servers configured."
 				: entries
 						.map(
-							({ name, config, scope, enabled }) =>
-								`${name} | ${config.type ?? "stdio"} | ${enabled ? "enabled" : "disabled"} | ${describeServerLocation(config) ?? "(unknown)"} [${scope}]`,
+							({ name, config, label, enabled }) =>
+								`${name} | ${config ? (config.type ?? "stdio") : "unknown"} | ${enabled ? "enabled" : "disabled"} | ${describeServerLocation(config) ?? "(unknown)"} [${label}]`,
 						)
 						.join("\n"),
 		);
@@ -257,6 +309,13 @@ async function handleEnableDisableCommand(
 	const enabled = verb === "enable";
 	try {
 		const entry = (await readMcpConfigEntries(runtime)).find(item => item.name === name);
+		// Client-declared servers bypass the override lists: a write here would report success and change nothing.
+		if (entry?.source?.provider === "acp") {
+			return usage(
+				`Server "${name}" is declared by the ACP client; ${verb} it in the client's MCP settings.`,
+				runtime,
+			);
+		}
 		const userPath = getMCPConfigPath("user", runtime.cwd);
 		if (!entry && enabled) {
 			const [disabledList, enabledList] = await Promise.all([
@@ -272,12 +331,12 @@ async function handleEnableDisableCommand(
 			projectPath: cfgMcpEnableProjectConfig.get(runtime.settings)
 				? getMCPConfigPath("project", runtime.cwd)
 				: undefined,
-			sourcePath: entry ? getMCPConfigPath(entry.scope, runtime.cwd) : undefined,
+			sourcePath: entry?.scope ? getMCPConfigPath(entry.scope, runtime.cwd) : undefined,
 			name,
 			enabled,
 		});
 		await runtime.output(
-			`Server "${name}" ${enabled ? "enabled" : "disabled"}${entry ? ` (${entry.scope} config)` : ""}.`,
+			`Server "${name}" ${enabled ? "enabled" : "disabled"}${entry?.scope ? ` (${entry.scope} config)` : entry ? ` (user override list; ${entry.label})` : ""}.`,
 		);
 	} catch (err) {
 		return usage(`Failed to ${verb} MCP server: ${errorMessage(err)}`, runtime);
@@ -289,7 +348,19 @@ async function handleRemoveCommand(rest: string, runtime: SlashCommandRuntime): 
 	if (parsed.error) return usage(parsed.error, runtime);
 	if (!parsed.name) return usage("Usage: /mcp remove <name> [--scope project|user]", runtime);
 	try {
-		await removeMCPServer(getMCPConfigPath(parsed.scope, runtime.cwd), parsed.name);
+		const filePath = getMCPConfigPath(parsed.scope, runtime.cwd);
+		const inFile = (await readMCPConfigFile(filePath)).mcpServers?.[parsed.name] !== undefined;
+		const source = inFile
+			? undefined
+			: (await readMcpConfigEntries(runtime)).find(item => item.name === parsed.name)?.source;
+		if (source) {
+			const origin = source.provider === "acp" ? "the ACP client" : shortenPath(source.path);
+			return usage(
+				`Server "${parsed.name}" is not in OMP's ${parsed.scope} config; it comes from ${origin}. Remove it there, or use /mcp disable ${parsed.name}.`,
+				runtime,
+			);
+		}
+		await removeMCPServer(filePath, parsed.name);
 		await runtime.output(`Removed server "${parsed.name}" from ${parsed.scope} config.`);
 	} catch (err) {
 		return usage(`Failed to remove MCP server: ${errorMessage(err)}`, runtime);
