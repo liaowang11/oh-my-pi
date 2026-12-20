@@ -22,11 +22,24 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection, ClientCapabilities, SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
-import { drive, driveTurn, elapse, flush, until, wait } from "./helpers/fake-clock";
+import { drive, elapse, flush, until, wait } from "./helpers/fake-clock";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
 const RECAP_SECONDS = 240;
 const COMPACTION_SECONDS = 300;
+
+/** Drive a turn of `session` to its result, with the clock standing still from the run's `agent_end` on. */
+async function driveTurn<T>(session: Pick<AgentSession, "subscribe">, work: Promise<T>): Promise<T> {
+	let ended = false;
+	const stop = session.subscribe(event => {
+		if (event.type === "agent_end") ended = true;
+	});
+	try {
+		return await drive(work, () => ended);
+	} finally {
+		stop();
+	}
+}
 
 describe("ACP idle maintenance", () => {
 	let settingsState: SettingsTestState;

@@ -113,8 +113,8 @@ describe.skipIf(process.platform === "win32")("ACP sessions through directory al
 
 			const opened = sessions.find(s => s.sessionId === stored.id);
 			expect(opened).toBeDefined();
-			// The recorded cwd is adopted as spelled in the header — not the alias.
-			expect(opened!.sessionManager.getCwd()).toBe(project);
+			// The client's spelling stays the runtime cwd; both name the project.
+			expect(opened!.sessionManager.getCwd()).toBe(alias);
 			expect(opened!.sessionManager.getSessionFile()).toBe(stored.file);
 			const messages = opened!.sessionManager.buildSessionContext().messages;
 			expect(messages.map(m => m.role)).toEqual(["user", "assistant"]);

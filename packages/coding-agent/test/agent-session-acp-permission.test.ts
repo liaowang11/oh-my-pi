@@ -2307,7 +2307,7 @@ it("cancelling a turn withdraws its open ACP permission request and tags the cal
 	const reader = toClient.readable.getReader();
 	const bashTool = makeFakeTool("bash");
 	session = await createSession([bashTool], {
-		bridge: createAcpClientBridge(connection, "s", {}),
+		bridge: createAcpClientBridge(connection, "s", {}, () => process.cwd()),
 		responses: [
 			{ content: [{ type: "toolCall", id: "call-rm", name: "bash", arguments: { command: "rm -rf build" } }] },
 			{ content: ["done"] },
