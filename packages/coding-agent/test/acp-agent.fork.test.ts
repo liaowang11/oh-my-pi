@@ -552,8 +552,12 @@ class FakeAgentSession {
 		return [];
 	}
 
-	setActiveToolsByName(toolNames: string[]): void {
+	/** Tool sets applied with `modeSwitch`, which forces the head to fold. */
+	modeSwitchToolSets: string[][] = [];
+
+	setActiveToolsByName(toolNames: string[], options?: { modeSwitch?: boolean }): void {
 		this.activeToolNames = [...toolNames];
+		if (options?.modeSwitch) this.modeSwitchToolSets.push([...toolNames]);
 	}
 
 	getGoalModeState(): GoalModeState | undefined {
@@ -3989,6 +3993,8 @@ describe("ACP agent", () => {
 		expect(session.getGoalModeState()?.goal.objective).toBe("Ship the release");
 		expect(session.getGoalModeState()?.enabled).toBe(true);
 		expect(session.getEnabledToolNames()).toContain("goal");
+		// Adding the goal tool is a mode switch, so the next request declares it even with a warm cache.
+		expect(session.modeSwitchToolSets).toEqual([expect.arrayContaining(["goal"])]);
 		expect(session.promptCalls).toEqual(["Ship the release"]);
 		expect(session.promptImages[0]).toEqual([{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" }]);
 		await expect(harness.agent.setSessionMode({ sessionId: created.sessionId, modeId: "plan" })).rejects.toThrow(

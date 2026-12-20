@@ -75,8 +75,11 @@ export function formatGoalDetails(state: GoalModeState): string {
 type GoalRuntimeContext = Pick<SlashCommandRuntime, "session" | "settings">;
 
 async function setGoalToolEnabled(runtime: GoalRuntimeContext, enabled: boolean): Promise<void> {
-	const tools = runtime.session.getEnabledToolNames().filter(name => name !== "goal");
-	await runtime.session.setActiveToolsByName(enabled ? [...tools, "goal"] : tools);
+	const enabledTools = runtime.session.getEnabledToolNames();
+	const tools = enabledTools.filter(name => name !== "goal");
+	// Adding the goal tool is a mode switch: the next request must declare it even with a warm cache.
+	const modeSwitch = enabled && !enabledTools.includes("goal");
+	await runtime.session.setActiveToolsByName(enabled ? [...tools, "goal"] : tools, { modeSwitch });
 }
 
 export async function handleAcpGuidedGoalCommand(
@@ -109,7 +112,7 @@ export async function handleAcpGuidedGoalCommand(
 	const previousTools = session.getEnabledToolNames();
 	if (!previousTools.includes("goal")) {
 		try {
-			await session.setActiveToolsByName([...previousTools, "goal"]);
+			await session.setActiveToolsByName([...previousTools, "goal"], { modeSwitch: true });
 		} catch (error) {
 			await session.setActiveToolsByName(previousTools);
 			throw error;
