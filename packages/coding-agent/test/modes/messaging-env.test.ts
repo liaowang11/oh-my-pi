@@ -13,7 +13,6 @@ import type { ExtensionAPI } from "../../src/extensibility/extensions/types";
 import { loadHooks } from "../../src/extensibility/hooks/loader";
 import type { AgentSession } from "../../src/session/agent-session";
 import { BashRunner } from "../../src/session/bash-runner";
-import type { ClientBridge, ClientBridgeTerminalHandle } from "../../src/session/client-bridge";
 import { SessionManager } from "../../src/session/session-manager";
 import type { ToolSession } from "../../src/tools";
 import { BashTool } from "../../src/tools/bash";
@@ -55,7 +54,7 @@ describe("session messaging command environments", () => {
 		temp.removeSync();
 	});
 
-	function tool(session?: AgentSession, bridge?: ClientBridge): BashTool {
+	function tool(session?: AgentSession): BashTool {
 		const key = crypto.randomUUID();
 		shellKeys.add(key);
 		return new BashTool({
@@ -69,7 +68,6 @@ describe("session messaging command environments", () => {
 			messagingSession: session,
 			getSessionFile: () => null,
 			getSessionId: () => key,
-			getClientBridge: () => bridge,
 		} as unknown as ToolSession);
 	}
 
@@ -112,25 +110,6 @@ describe("session messaging command environments", () => {
 		});
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toBe("|");
-	});
-
-	it("ACP terminal requests carry the caller's credentials without exposing another conversation's values", async () => {
-		const handle: ClientBridgeTerminalHandle = {
-			terminalId: "env-terminal",
-			waitForExit: async () => ({ exitCode: 0, signal: null }),
-			currentOutput: async () => ({ output: "done", truncated: false }),
-			kill: async () => {},
-			release: async () => {},
-		};
-		const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal: async () => handle };
-		const create = vi.spyOn(bridge, "createTerminal");
-		await tool(caller(true), bridge).execute("main-env", { command: "true" });
-		await tool(caller(false), bridge).execute("helper-env", { command: "true" });
-		// Session identity (PI_SESSION_*) rides along too; only the messaging keys are under test.
-		const messagingEnv = (call: number) =>
-			create.mock.calls[call]![0].env?.filter(({ name }) => name.startsWith("OMP_MESSAGING_"));
-		expect(messagingEnv(0)).toEqual(Object.entries(ownEnv).map(([name, value]) => ({ name, value })));
-		expect(messagingEnv(1)).toEqual([]);
 	});
 
 	it("isolated helpers cannot reuse credentials inherited by either Bun exec or the native C environment", async () => {

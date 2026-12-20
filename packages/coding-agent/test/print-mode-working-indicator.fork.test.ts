@@ -6,6 +6,7 @@ import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import * as messagingHost from "@oh-my-pi/pi-coding-agent/session/messaging-host";
+import type { TextOutputSink } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import type { PlanProposalHandler } from "@oh-my-pi/pi-coding-agent/tools/resolve";
 
 function makeAssistantMessage(text: string): AssistantMessage {
@@ -108,8 +109,8 @@ function createDelayedSession(
 		abort: async () => {
 			abortCalls++;
 		},
-		setTextOutputCommitted: (committed: boolean) => {
-			textOutputCommitted = committed;
+		setTextOutput: (sink: TextOutputSink) => {
+			textOutputCommitted = sink === "committed";
 		},
 		subscribe: (listener: (event: AgentSessionEvent) => void) => {
 			subscriber = listener;

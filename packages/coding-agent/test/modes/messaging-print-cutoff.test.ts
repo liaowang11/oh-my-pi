@@ -69,6 +69,7 @@ test("enabled print closes inbound admission before draining and prints its own 
 		extensionRunner: undefined,
 		messaging: {},
 		isStreaming: false,
+		setTextOutput: () => {},
 		hasAdmittedSubmission: false,
 		queuedMessageCount: 0,
 		agent: { hasQueuedMessages: () => false },
@@ -102,7 +103,6 @@ test("enabled print closes inbound admission before draining and prints its own 
 			subscriber?.({ type: "agent_end", messages: [laterAnswer] });
 		},
 		getLastAssistantMessage: () => lastAssistant,
-		setTextOutputCommitted: () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForAdvisorCatchup: async () => true,
 		dispose: async () => {
@@ -170,6 +170,7 @@ test("accepted print turns can send real replies after cutoff and before full bi
 		sessionManager: manager,
 		extensionRunner: undefined,
 		isStreaming: false,
+		setTextOutput: () => {},
 		isSubagent: false,
 		isMessagingReceivingSuspended: false,
 		isSessionTransitioning: false,
@@ -227,7 +228,6 @@ test("accepted print turns can send real replies after cutoff and before full bi
 			expect(replies.map(item => item.body)).toEqual(["reply from accepted turn"]);
 		},
 		getLastAssistantMessage: () => answer,
-		setTextOutputCommitted: () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForAdvisorCatchup: async () => true,
 		dispose: async () => {},
@@ -281,6 +281,7 @@ test.each(["text", "json"] as const)(
 			sessionManager: manager,
 			extensionRunner: undefined,
 			isStreaming: false,
+			setTextOutput: () => {},
 			hasAdmittedSubmission: false,
 			queuedMessageCount: 0,
 			agent: { hasQueuedMessages: () => false },
@@ -300,7 +301,6 @@ test.each(["text", "json"] as const)(
 			waitForIdle: async () => {},
 			waitForRunEnd: async () => {},
 			getLastAssistantMessage: () => answer,
-			setTextOutputCommitted: () => {},
 			prepareForHeadlessAdvisorDrain: () => {},
 			waitForAdvisorCatchup: async () => true,
 			dispose: async () => {},

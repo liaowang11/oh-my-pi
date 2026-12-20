@@ -34,6 +34,7 @@ describe("/schedule over ACP", () => {
 			skills: [],
 			sessionManager: { getCwd: () => process.cwd() },
 			setSlashCommands() {},
+			isSpotlightCompactionAvailable: () => false,
 		};
 		const commands = await buildAvailableSlashCommands(
 			session as never,

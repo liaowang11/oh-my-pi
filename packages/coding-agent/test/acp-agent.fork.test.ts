@@ -552,6 +552,10 @@ class FakeAgentSession {
 		return [];
 	}
 
+	isSpotlightCompactionAvailable(): boolean {
+		return false;
+	}
+
 	/** Tool sets applied with `modeSwitch`, which forces the head to fold. */
 	modeSwitchToolSets: string[][] = [];
 

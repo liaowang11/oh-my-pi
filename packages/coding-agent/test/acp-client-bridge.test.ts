@@ -80,12 +80,12 @@ it("sends an AIR client the prompt's reason and defaultToNo as claude-agent-acp 
 	const presentation = { defaultToNo: true, reason: "Critical pattern detected" };
 	const airCapabilities = { _meta: { jetbrains: { air: { version: 1, capabilities: [] } } } };
 
-	await createAcpClientBridge(connection, "session-1", airCapabilities).requestPermission!(
-		{ ...toolCall, presentation },
-		options,
-	);
-	await createAcpClientBridge(connection, "session-1", airCapabilities).requestPermission!({ ...toolCall }, options);
-	await createAcpClientBridge(connection, "session-1", {}).requestPermission!({ ...toolCall, presentation }, options);
+	const cwd = () => process.cwd();
+	const airBridge = createAcpClientBridge(connection, "session-1", airCapabilities, cwd);
+	await airBridge.requestPermission!({ ...toolCall, presentation }, options);
+	await airBridge.requestPermission!({ ...toolCall }, options);
+	const plainBridge = createAcpClientBridge(connection, "session-1", {}, cwd);
+	await plainBridge.requestPermission!({ ...toolCall, presentation }, options);
 
 	expect(requests[0]._meta).toEqual({
 		jetbrains: {
