@@ -3250,7 +3250,10 @@ export class AcpAgent implements Agent {
 		// Cold resume pauses an active goal, matching the interactive session path.
 		const restored = await restoreGoalMode(session, session.sessionManager.buildSessionContext());
 		if (restored?.enabled) {
-			await session.setActiveToolsByName([...new Set([...session.getEnabledToolNames(), "goal"])]);
+			const enabledTools = session.getEnabledToolNames();
+			await session.setActiveToolsByName([...new Set([...enabledTools, "goal"])], {
+				modeSwitch: !enabledTools.includes("goal"),
+			});
 		}
 	}
 
