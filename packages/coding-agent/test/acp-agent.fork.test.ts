@@ -38,6 +38,7 @@ import type {
 	AgentSessionEvent,
 	UsageFallbackConfirmation,
 } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession as LiveAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
@@ -524,6 +525,12 @@ class FakeAgentSession {
 		await this.sessionManager.close();
 	}
 
+	readonly effectiveExtensionRoots = undefined;
+	reloadSources = LiveAgentSession.prototype.reloadSources;
+	async reloadAll(reload: () => Promise<unknown>) {
+		await reload();
+		return { head: "unchanged", errors: [] };
+	}
 	async reload(): Promise<void> {}
 
 	async newSession(): Promise<boolean> {
