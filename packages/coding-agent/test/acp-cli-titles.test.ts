@@ -60,7 +60,10 @@ describe("ACP CLI session titles", () => {
 						},
 					}),
 				);
-				await Bun.write(root.join(".omp", "config.yml"), "title:\n  icons: emoji\n");
+				await Bun.write(
+					root.join(".omp", "config.yml"),
+					"title:\n  icons: emoji\ncomposer:\n  predictions: false\n",
+				);
 				const proc = Bun.spawn(
 					[
 						process.execPath,

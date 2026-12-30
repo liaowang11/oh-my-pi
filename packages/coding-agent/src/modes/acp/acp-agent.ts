@@ -137,6 +137,7 @@ import {
 	readSessionInfo,
 	type SessionContinuation,
 	sessionIdFromSessionPath,
+	isEmptySession,
 	type SessionInfo as StoredSessionInfo,
 } from "../../session/session-listing";
 import { titleFitsSessionSlot } from "../../session/session-title-slot";
@@ -737,7 +738,7 @@ type ManagedSessionRecord = {
 	// updates; set only when the client advertises AIR `asyncTasks` and the
 	// session owns a job manager. Released in `#disposeSessionRecord`.
 	asyncTaskRelay: AcpAsyncTaskRelay | undefined;
-	// The cross-session messaging name `#pushSessionInfoUpdate` last sent.
+	// The cross-session messaging name `#publishTitle` last sent.
 	sentMessagingName: string | undefined;
 	// The AIR goal snapshot (JSON) `#pushGoalUpdate` last sent, so an unchanged
 	// goal is not re-sent; `undefined` until one was sent.
@@ -5658,8 +5659,8 @@ export class AcpAgent implements Agent {
 		// A prompt can open delivery sooner: it proves the client knows the id.
 		//
 		// A client loading an open session rebuilds its view, so the title is sent again.
-		const opened = this.#sessions.get(sessionId);
-		if (opened?.publishedTitle !== undefined) opened.publishedTitle = null;
+		if (record.publishedTitle !== undefined) record.publishedTitle = null;
+		record.sentMessagingName = undefined;
 		setTimeout(() => {
 			if (this.#connection.signal.aborted || this.#sessions.get(sessionId) !== record) {
 				return;
@@ -5728,18 +5729,30 @@ export class AcpAgent implements Agent {
 		if (goal) await this.#pushGoalUpdate(record, goal);
 	}
 
-	/** Send the session's title if this client has not seen it. `null` clears a title it was sent earlier. */
+	/**
+	 * Send the session's title and cross-session messaging name, each only if this client has not seen it. A `null`
+	 * title clears one it was sent earlier. The name rides in claude-agent-acp's `_meta.claudeCode.messagingName`
+	 * shape, so a client reads both agents' the same way.
+	 */
 	#publishTitle(record: ManagedSessionRecord): void {
 		if (!record.lifetimeUpdatesReady || record.closedError) return;
 		const title = record.session.sessionName;
-		if (title === record.publishedTitle) return;
+		const sendTitle = title !== record.publishedTitle;
+		const messagingName = ownMessagingName(record.session);
+		const sendName = messagingName !== undefined && messagingName !== record.sentMessagingName;
+		if (!sendTitle && !sendName) return;
 		record.publishedTitle = title;
+		if (sendName) record.sentMessagingName = messagingName;
 		this.#trackLifetimeDelivery(
 			record,
 			"session_info_update",
 			this.#connection.sessionUpdate({
 				sessionId: record.protocolSessionId,
-				update: { sessionUpdate: "session_info_update", title: title ?? null },
+				update: {
+					sessionUpdate: "session_info_update",
+					...(sendTitle ? { title: title ?? null } : {}),
+					...(sendName ? { _meta: { claudeCode: { messagingName: { address: messagingName } } } } : {}),
+				},
 			}),
 		);
 	}
@@ -5779,13 +5792,8 @@ export class AcpAgent implements Agent {
 		if (!this.#canDeliver(record, promptTurn)) return;
 		await this.#pushUsageUpdate(record);
 		if (!this.#canDeliver(record, promptTurn)) return;
-		await this.#connection.sessionUpdate({
-			sessionId: record.protocolSessionId,
-			update: {
-				sessionUpdate: "session_info_update",
-				updatedAt: new Date().toISOString(),
-			},
-		});
+		// A rename reaches the messaging name late, so catch up with it here.
+		this.#publishTitle(record);
 		// Not awaited: a usage cache miss is a network call, which must not delay the prompt response.
 		// A usage-limited turn waits on it, bounded, before failing (`#usageLimitTurnFailure`).
 		record.rateLimitPush = this.#pushRateLimitUpdates(record);
@@ -5857,30 +5865,6 @@ export class AcpAgent implements Agent {
 		} catch (error) {
 			logger.debug("Failed to push ACP rate limits", { acpSessionId: sessionId, error: String(error) });
 		}
-	}
-
-	/**
-	 * Sends the session's title and cross-session messaging name, each only when
-	 * the client does not have it yet. The name rides in claude-agent-acp's
-	 * `_meta.claudeCode.messagingName` shape, so a client reads both agents' the
-	 * same way.
-	 */
-	async #pushSessionInfoUpdate(record: ManagedSessionRecord, updatedAt = new Date().toISOString()): Promise<void> {
-		const title = record.session.sessionName;
-		const sendTitle = !!title && title !== record.sentTitle;
-		const messagingName = ownMessagingName(record.session);
-		const sendName = messagingName !== undefined && messagingName !== record.sentMessagingName;
-		if (!sendTitle && !sendName) return;
-		if (sendTitle) record.sentTitle = title;
-		if (sendName) record.sentMessagingName = messagingName;
-		await this.#connection.sessionUpdate({
-			sessionId: record.protocolSessionId,
-			update: {
-				sessionUpdate: "session_info_update",
-				...(sendTitle ? { title, updatedAt } : {}),
-				...(sendName ? { _meta: { claudeCode: { messagingName: { address: messagingName } } } } : {}),
-			},
-		});
 	}
 
 	/**
