@@ -14,6 +14,7 @@ import "./mcp";
 import "./memory";
 import "./autoresearch";
 import "./goal";
+import "./cron";
 import "./debug";
 import "./github";
 import "./think";
