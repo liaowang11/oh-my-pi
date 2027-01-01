@@ -13,6 +13,7 @@ import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { tabAt } from "@oh-my-pi/pi-tui/term/painters/tabs";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { logger } from "@oh-my-pi/pi-utils";
+import { sanitizeDisplayLine } from "../../../extensibility/inventory/display-text";
 import type {
 	ExtensionDashboardRuntime,
 	ExtensionToggleBlocks,
@@ -140,6 +141,12 @@ export class ExtensionDashboardModel {
 	dispose(): void {
 		for (const unsubscribe of this.#unsubscribers) unsubscribe();
 		this.#unsubscribers = [];
+	}
+
+	/** The line under the title: where other sessions reach this one. */
+	peerAddressLine(): string | undefined {
+		const address = this.runtime.peerAddress?.();
+		return address === undefined ? undefined : `Peer address  ${sanitizeDisplayLine(address)}`;
 	}
 
 	// ─── Tabs ───────────────────────────────────────────────────────────────
@@ -366,9 +373,9 @@ export class ExtensionDashboardModel {
 	/** A pointer event at a cell of the face `layout`. */
 	mouse(layout: DashboardLayout, event: MouseEvent, row: number, col: number): void {
 		const innerCol = col - 2;
-		const tabLine = row - 1;
+		const tabLine = row - layout.headRows;
 		const overTabs = tabLine >= 0 && tabLine < layout.tabRows;
-		const bodyLine = row - (layout.tabRows + 2);
+		const bodyLine = tabLine - (layout.tabRows + 1);
 		const inBody =
 			bodyLine >= 0 && bodyLine < layout.contentRows && col >= 2 && col < 2 + layout.left + 3 + layout.right;
 		const overList = inBody && innerCol < layout.left;

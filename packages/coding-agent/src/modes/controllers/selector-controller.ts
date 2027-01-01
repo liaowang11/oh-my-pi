@@ -111,6 +111,7 @@ import { openPath } from "../../utils/open";
 import { setSessionTerminalTitle } from "../../utils/title-generator";
 import { createAgentsHubDeps } from "../agents-hub-deps";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
+import { peerAddressDisplay } from "../../session/messaging-host";
 import { collapseSharedUsageReports } from "../../session/usage-display";
 import { limitMatchesActiveAccount } from "../../slash-commands/helpers/active-oauth-account";
 import { createAgentHubRuntime } from "../agent-hub-runtime";
@@ -823,6 +824,7 @@ export class SelectorController {
 				onMcpToolsChanged: tools => this.ctx.session.refreshMCPTools(tools),
 				browserMcpFilterEnabled: () =>
 					this.ctx.session.getEvalPreludes().some(definition => definition.name === "browser"),
+				peerAddress: () => peerAddressDisplay(this.ctx.session),
 			}),
 			terminal: { theme: currentTheme, size: this.ctx.shell.size },
 			toolSource: {

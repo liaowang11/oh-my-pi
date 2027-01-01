@@ -1,6 +1,9 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, it } from "bun:test";
-import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
+import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
+import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
+import { corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
+import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { ExtensionDashboardRuntime } from "../../../../src/extensibility/inventory/extension-dashboard";
 import type {
 	MCPConnectionDisplay,
@@ -8,8 +11,9 @@ import type {
 	MCPServerDisplay,
 } from "../../../../src/extensibility/inventory/mcp-runtime";
 import type { Extension, ExtensionProvider } from "../../../../src/extensibility/inventory/types";
+import { ExtensionDashboard } from "../../../../src/ui/overlays/panels/extensions-dashboard";
 import { ExtensionDashboardModel } from "../../../../src/ui/overlays/panels/extensions-dashboard-model";
-import { listRows } from "../../../../src/ui/styles/panels/extensions";
+import { dashboardLayout, listRows } from "../../../../src/ui/styles/panels/extensions";
 import { keyFromRaw } from "../harness";
 
 // ─── Fixtures (the corpus builder's inventory) ──────────────────────────────
@@ -331,6 +335,67 @@ it("restores the provider's master switch and items after tabbing with an active
 		expect(text).toContain("deploy");
 		expect(text).toContain("béta");
 		expect(text).not.toContain("alpha");
+	} finally {
+		model.dispose();
+	}
+});
+
+/** The whole control center for a session reachable at `address`: terminal rows, native node, and its model. */
+async function addressedDashboard(address: (() => string) | undefined) {
+	const env = corpusEnvironment("dark");
+	const model = await ExtensionDashboardModel.create({
+		runtime: { ...runtime(extensions), peerAddress: address },
+		terminal: { theme: env.theme, size: () => ({ columns: 120, rows: 30 }) },
+	});
+	return {
+		model,
+		layout: () => dashboardLayout(model, 120, 30, env.theme()),
+		draw: () =>
+			createRoot(dispose => {
+				try {
+					const node = ExtensionDashboard({ model });
+					if (!isUiNode(node)) throw new Error("Expected the dashboard's picker");
+					return {
+						rows: paintNode(env, node, 120).rows.map(row => Bun.stripANSI(row)),
+						native: describeTree(node, env),
+					};
+				} finally {
+					dispose();
+				}
+			}),
+	};
+}
+
+it("shows the session's peer address under the title, in the same height", async () => {
+	const addressed = await addressedDashboard(() => "pipe:omp-msg-test");
+	const plain = await addressedDashboard(undefined);
+	try {
+		const shown = addressed.draw();
+		expect(shown.rows[1]).toContain("Peer address  pipe:omp-msg-test");
+		expect(shown.native).toMatchObject({ k: "picker", p: { subtitle: "Peer address  pipe:omp-msg-test" } });
+		const without = plain.draw();
+		expect(without.rows.join("\n")).not.toContain("Peer address");
+		expect(JSON.stringify(without.native)).not.toContain("Peer address");
+		expect(shown.rows).toHaveLength(without.rows.length);
+	} finally {
+		addressed.model.dispose();
+		plain.model.dispose();
+	}
+});
+
+it("keeps the pointer on the row under it below the peer address", async () => {
+	const { model, layout } = await addressedDashboard(() => "pipe:omp-msg-test");
+	try {
+		const rows = layout().rows.map(row => Bun.stripANSI(row));
+		const click = (text: string) => {
+			const row = rows.findIndex(line => line.includes(text));
+			const col = rows[row]!.indexOf(text);
+			model.mouse(layout(), { action: "press", button: "left" } as MouseEvent, row, col);
+		};
+		click("béta");
+		expect(model.selected?.id).toBe("skill:beta");
+		click("Claude Code (");
+		expect(model.activeProviderId()).toBe("claude");
 	} finally {
 		model.dispose();
 	}

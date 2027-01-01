@@ -26,4 +26,6 @@ export interface ExtensionDashboardRuntime {
 	subscribeMcpChanges(onChange: () => void): Array<() => void>;
 	mcpSource?: MCPRuntimeSource;
 	inspectorSource?: ExtensionInspectorSource;
+	/** Where other omp sessions reach this one, or why they cannot. Absent: the dashboard does not show it. */
+	peerAddress?(): string;
 }

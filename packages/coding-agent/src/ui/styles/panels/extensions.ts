@@ -601,6 +601,8 @@ const TITLE = "Extension Control Center";
 /** Where the dashboard's parts sit at a width. */
 export interface DashboardLayout {
 	readonly rows: string[];
+	/** Rows above the tab bar: the title, and the peer address when shown. */
+	readonly headRows: number;
 	readonly tabRows: number;
 	/** The painted tab bar (rows and where each tab sits). */
 	readonly tabs: TabStrip;
@@ -624,7 +626,9 @@ export function dashboardLayout(
 		`${edge(box.vertical)} ${width > 4 ? padTo(truncate(content, width - 4, "…"), width - 4) : ""} ${edge(box.vertical)}`;
 	const divider = edge(`${box.teeRight}${box.horizontal.repeat(Math.max(0, width - 2))}${box.teeLeft}`);
 	const tabs = tabBar(theme, model.tabViews(), model.activeTab, inner, model.hoverTab ?? undefined);
-	const contentRows = Math.max(5, Math.max(14, height) - (tabs.rows.length + 5));
+	const address = model.peerAddressLine();
+	const headRows = address === undefined ? 1 : 2;
+	const contentRows = Math.max(5, Math.max(14, height) - (headRows + tabs.rows.length + 4));
 	const left = Math.floor(inner / 2);
 	const right = Math.max(0, inner - left - 3);
 	const list = listRows(model.list, left, theme, Math.max(3, contentRows - 2));
@@ -637,6 +641,7 @@ export function dashboardLayout(
 	rows.push(
 		`${edge(`${box.topLeft}${box.horizontal}`)}${theme.style("strong", theme.fg("accent", shown))}${edge(`${box.horizontal.repeat(Math.max(0, width - 3 - visibleWidth(shown)))}${box.topRight}`)}`,
 	);
+	if (address !== undefined) rows.push(row(theme.fg("dim", address)));
 	for (const line of tabs.rows) rows.push(row(line));
 	rows.push(divider);
 	for (let i = 0; i < contentRows; i++)
@@ -650,6 +655,7 @@ export function dashboardLayout(
 	rows.push(edge(`${box.bottomLeft}${box.horizontal.repeat(Math.max(0, width - 2))}${box.bottomRight}`));
 	return {
 		rows,
+		headRows,
 		tabRows: tabs.rows.length,
 		tabs,
 		contentRows,

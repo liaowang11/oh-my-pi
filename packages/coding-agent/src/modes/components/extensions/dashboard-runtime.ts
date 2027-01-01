@@ -29,6 +29,7 @@ export function createExtensionDashboardRuntime(options: {
 	eventBus?: EventBus;
 	onMcpToolsChanged?: (tools: CustomTool[]) => Promise<void> | void;
 	browserMcpFilterEnabled?: () => boolean;
+	peerAddress?: () => string;
 }): ExtensionDashboardRuntime {
 	const {
 		cwd,
@@ -41,6 +42,7 @@ export function createExtensionDashboardRuntime(options: {
 		browserMcpFilterEnabled,
 	} = options;
 	return {
+		peerAddress: options.peerAddress,
 		getDisabledExtensions: () => cfgDisabledExtensions.get(settings),
 		setExtensionDisabled: (id, disabled) => cfgDisabledExtensionList.setMember(settings, id, { member: disabled }),
 		getToggleBlocks() {

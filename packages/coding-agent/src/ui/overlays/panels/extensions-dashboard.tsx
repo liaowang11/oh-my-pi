@@ -417,6 +417,7 @@ export function ExtensionDashboard(props: { readonly model: ExtensionDashboardMo
 		<picker
 			term={() => ({ role: "omp.extensions", dashboard: model, rev: rev() })}
 			title="Extension Control Center"
+			subtitle={() => (rev(), model.peerAddressLine())}
 			icon="extension"
 			noun="extensions"
 			size="lg"
