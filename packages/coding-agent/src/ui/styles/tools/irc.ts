@@ -1,4 +1,7 @@
-/** `omp.irc.*` cards: a head line, then the message lines behind a dim quote rail, capped while collapsed. */
+/**
+ * `omp.irc.*` cards: a head line, then the message lines behind a dim quote rail, capped while collapsed.
+ * A message from another session is one dim line until expanded.
+ */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { elapsedAt } from "@oh-my-pi/pi-tui/term/painters/elapsed";
@@ -47,8 +50,17 @@ function paintIrcCard(node: UiNode, cx: PaintContext): Block {
 		term?: { message?: IrcMessage; expanded?: boolean };
 	};
 	const head = props.head ?? [];
-	const meta = head.slice(1).map(span => span.t.trim());
 	const children = node.children();
+	const md = children.find(child => child.kind === "md");
+	const body = (expanded: boolean) => (md ? bodyRows(cx, (md.props() as { text?: string }).text ?? "", expanded) : []);
+	const message = props.term?.message;
+	const expanded = props.term?.expanded === true;
+	if (message?.remote) {
+		const summary = head.slice(1).map(span => span.t);
+		const line = theme.fg("dim", truncate(`${ircTitle(message, theme)}${summary.join("")}`, cx.width));
+		return { rows: [line, ...(expanded ? body(true) : [])].map(row => truncate(row, cx.width)) };
+	}
+	const meta = head.slice(1).map(span => span.t.trim());
 	const elapsed = children
 		.find(child => child.kind === "row")
 		?.children()
@@ -57,13 +69,10 @@ function paintIrcCard(node: UiNode, cx: PaintContext): Block {
 		const ms = elapsedAt(elapsed, elapsed.props() as TspElapsedProps, cx.now());
 		meta.push(formatAge(Math.max(1, Math.round(ms / 1000))));
 	}
-	const title = props.term?.message ? ircTitle(props.term.message, theme) : (head[0]?.t ?? "");
+	const title = message ? ircTitle(message, theme) : (head[0]?.t ?? "");
 	let line = `${theme.fg("accent", theme.symbols.symbol("tool.irc"))} ${theme.fg("accent", title)}`;
 	if (meta.length > 0) line += ` ${theme.fg("dim", meta.join(" · "))}`;
-	const rows = [line];
-	const md = children.find(child => child.kind === "md");
-	if (md) rows.push(...bodyRows(cx, (md.props() as { text?: string }).text ?? "", props.term?.expanded === true));
-	return { rows: rows.map(row => truncate(row, cx.width)) };
+	return { rows: [line, ...body(expanded)].map(row => truncate(row, cx.width)) };
 }
 
 defineRolePainter("card", "omp.irc", paintIrcCard, { prefix: true });

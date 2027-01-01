@@ -388,6 +388,8 @@ export interface IrcMessageDetails {
 	readonly replyTo?: string;
 	readonly pool?: string;
 	readonly mode?: string;
+	/** An `irc:incoming` message another omp session sent. */
+	readonly remote?: boolean;
 }
 
 /** Whether a custom message type is an IRC card. */
@@ -412,6 +414,7 @@ export function ircMessage(
 		timestamp,
 		pool: details?.pool,
 		mode: details?.mode,
+		remote: kind === "incoming" && details?.remote === true,
 	};
 }
 

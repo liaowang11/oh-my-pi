@@ -3,17 +3,20 @@
  * IRC message cards: live agent-to-agent traffic in the transcript —
  * incoming DMs (`IRC ⟵ Anna`), auto-replies sent on this session's behalf
  * (`IRC ➤ Ben auto`), relayed traffic between other agents and workpool
- * fan-outs — with the message's age and its Markdown body.
+ * fan-outs — with the message's age and its Markdown body. A message from
+ * another omp session is one line (`IRC ⟵ @release notes: First line`) until
+ * expanded, and its text is untrusted: controls and escapes are dropped.
  *
  * Terminal look: `omp.irc.*` cards (`src/ui/styles/tools/irc.ts`); the
  * transcript's expand state reaches it as `term.expanded`.
  */
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
+import { normalizeLineEndings } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
-import { providerMarkdown } from "../transcript/provider-text";
+import { providerDisplayText, providerMarkdown } from "../transcript/provider-text";
 import { cleanText } from "./agent-common";
 
 export interface IrcMessage {
@@ -26,15 +29,17 @@ export interface IrcMessage {
 	readonly timestamp?: number;
 	readonly pool?: string;
 	readonly mode?: string;
+	/** Sent by another omp session (an incoming message only). */
+	readonly remote?: boolean;
 }
 
 /** An IRC heading with the given preset's directional glyph. */
 export function ircTitle(card: IrcMessage, theme: Theme): string {
-	const from = cleanText(card.from?.trim() || "?");
+	const from = cleanText(normalizeLineEndings(card.from?.trim() || "?")).replaceAll("\n", " ");
 	const to = cleanText(card.to?.trim() || "?");
 	switch (card.kind) {
 		case "incoming":
-			return `IRC ${theme.symbols.symbol("nav.back")} ${from}`;
+			return `IRC ${theme.symbols.symbol("nav.back")} ${card.remote ? "@" : ""}${from}`;
 		case "autoreply":
 			return `IRC ${theme.symbols.symbol("nav.selected")} ${to}`;
 		case "workpool":
@@ -54,8 +59,12 @@ export function IrcMessageCard(props: {
 	readonly obfuscator?: () => SecretObfuscator | undefined;
 }): JSXNode {
 	const card = props.message;
-	const body = card.body ?? "";
+	const body = card.remote ? cleanText(normalizeLineEndings(card.body ?? "")) : (card.body ?? "");
 	const tail: TspSpan[] = [];
+	if (card.remote) {
+		const first = body.split("\n").find(line => line.trim());
+		if (first) tail.push({ s: "muted", t: `: ${providerDisplayText(first.trim(), props.obfuscator?.())}` });
+	}
 	if (card.kind === "autoreply") tail.push({ s: "muted", t: " auto" });
 	if (card.kind === "workpool" && card.mode) tail.push({ s: "muted", t: ` ${cleanText(card.mode)}` });
 	if (card.replyTo) tail.push({ s: "muted", t: " reply" });
@@ -67,7 +76,7 @@ export function IrcMessageCard(props: {
 			tone="info"
 			head={() => [{ s: "toolTitle strong", t: ircTitle(card, currentTheme()) }, ...tail]}
 			collapsible={body.trim().length > 0}
-			preview={{ lines: 3 }}
+			preview={{ lines: card.remote ? 0 : 3 }}
 			term={() => ({ message: card, expanded: expanded?.() === true })}
 		>
 			{card.timestamp ? (
